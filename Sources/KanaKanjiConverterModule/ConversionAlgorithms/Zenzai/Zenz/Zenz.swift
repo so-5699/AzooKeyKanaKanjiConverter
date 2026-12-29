@@ -1,6 +1,9 @@
 import EfficientNGram
 package import Foundation
 import SwiftUtils
+#if ZenzInfer
+import ZenzInfer
+#endif
 
 /// 同一モデルのnative contextをConverter間で共有する。
 ///
@@ -33,7 +36,12 @@ private final class SharedZenzCache: @unchecked Sendable {
 package final class Zenz {
     package var resourceURL: URL
     private var zenzContext: ZenzContext?
+    private let modelPath: String
     private let inferenceLock = NSLock()
+    #if ZenzInfer
+    private var zenzInferEngine: ZenzEngine?
+    private var zenzInferEngineUnavailable = false
+    #endif
 
     package static func shared(resourceURL: URL) throws -> Zenz {
         try SharedZenzCache.shared.zenz(resourceURL: resourceURL)
@@ -43,23 +51,50 @@ package final class Zenz {
         self.resourceURL = resourceURL
         // macOS 13〜15 の path(percentEncoded:) は相対 URL を baseURL に対して解決しない。
         let absoluteURL = resourceURL.absoluteURL
-        do {
-            #if canImport(Darwin)
-            if #available(iOS 16, macOS 13, *) {
-                self.zenzContext = try ZenzContext.createContext(path: absoluteURL.path(percentEncoded: false))
-            } else {
-                // this is not percent-encoded
-                self.zenzContext = try ZenzContext.createContext(path: absoluteURL.path)
-            }
-            #else
+        #if canImport(Darwin)
+        if #available(iOS 16, macOS 13, *) {
+            self.modelPath = absoluteURL.path(percentEncoded: false)
+        } else {
             // this is not percent-encoded
-            self.zenzContext = try ZenzContext.createContext(path: absoluteURL.path)
-            #endif
+            self.modelPath = absoluteURL.path
+        }
+        #else
+        // this is not percent-encoded
+        self.modelPath = absoluteURL.path
+        #endif
+        do {
+            self.zenzContext = try ZenzContext.createContext(path: self.modelPath)
             debug("Loaded model \(resourceURL.lastPathComponent)")
         } catch {
-            throw error
+            // ZenzInferバックエンド専用で使う場合、llama.cppで読めないモデル
+            // (zenz-v3.5のカスタムアーキテクチャ等) でもZenz自体は生成できる必要がある。
+            // llama側の失敗は致命扱いにせず、llama経路の呼び出しが .error を返す形に縮退する。
+            self.zenzContext = nil
+            debug("Zenz: llama backend could not load model (ZenzInfer backend may still work): \(error)")
         }
     }
+
+    #if ZenzInfer
+    /// ZenzInferエンジンを遅延生成する。モデル読み込みに失敗したら以後は再試行しない。
+    func zenzInferEngineIfAvailable() -> ZenzEngine? {
+        if let zenzInferEngine {
+            return zenzInferEngine
+        }
+        if zenzInferEngineUnavailable {
+            return nil
+        }
+        do {
+            // contextはllama経路の n_ctx=512 に合わせて512にする
+            let engine = try ZenzEngine(modelPath: self.modelPath, threads: 4, context: 512)
+            self.zenzInferEngine = engine
+            return engine
+        } catch {
+            self.zenzInferEngineUnavailable = true
+            debug("Zenz: ZenzInfer could not load model: \(error)")
+            return nil
+        }
+    }
+    #endif
 
     package func endSession() {
         // contextはモデル単位で共有される。各呼び出し時にtoken prefixを照合して
@@ -74,10 +109,23 @@ package final class Zenz {
         prefixConstraint: Kana2Kanji.PrefixConstraint,
         personalizationMode: (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)?,
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
+        backend: ConvertRequestOptions.ZenzaiMode.Backend = .llama,
         memoizationCache: ZenzaiMemoizationCache,
         previousEvaluationPrompt: inout String?
     ) -> CandidateEvaluationResult {
         self.inferenceLock.withLock {
+            if backend == .zenzInfer {
+                #if ZenzInfer
+                return self.evaluateWithZenzInfer(
+                    convertTarget: convertTarget,
+                    candidates: candidates,
+                    versionDependentConfig: versionDependentConfig
+                )
+                #else
+                // trait `ZenzInfer` なしで .zenzInfer が指定された場合はエラーとして扱う
+                return .error
+                #endif
+            }
             guard let zenzContext else {
                 return .error
             }

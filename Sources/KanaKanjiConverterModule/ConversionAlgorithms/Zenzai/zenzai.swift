@@ -194,6 +194,7 @@ extension Kana2Kanji {
         requestRichCandidates: Bool,
         personalizationMode: (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)?,
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
+        backend: ConvertRequestOptions.ZenzaiMode.Backend = .llama,
         dicdataStoreState: DicdataStoreState
     ) -> (result: LatticeNode, lattice: Lattice, cache: ZenzaiCache) {
         let latticeInputData = Self.zenzaiLatticeInputData(for: inputData)
@@ -432,6 +433,7 @@ extension Kana2Kanji {
                     prefixConstraint: constraint,
                     personalizationMode: personalizationMode,
                     versionDependentConfig: versionDependentConfig,
+                    backend: backend,
                     memoizationCache: zenzaiMemoizationCache,
                     previousEvaluationPrompt: &previousEvaluationPrompt
                 )

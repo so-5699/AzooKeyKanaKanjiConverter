@@ -215,6 +215,15 @@ public struct ConvertRequestOptions: Sendable {
     }
 
     public struct ZenzaiMode: Sendable, Equatable {
+        /// Zenzaiの推論バックエンド。
+        /// - llama: 従来のllama.cppバックエンド (CZenzBackend/ZenzBackend)。トークン単位のlogits審査を行う。
+        /// - zenzInfer: ZenzInfer (nuskey8/ZenzInfer) バックエンド。zenz-v3.5等のカスタムアーキテクチャ向け。
+        ///   `convert` の全文結果を wholeResult 制約として使う方式で、トークン単位の審査は行わない。
+        ///   有効化にはPackage trait `ZenzInfer` が必要 (Appleプラットフォームのみ)。
+        public enum Backend: Sendable, Equatable {
+            case llama
+            case zenzInfer
+        }
         public struct PersonalizationMode: Sendable, Equatable {
             public init(baseNgramLanguageModel: String, personalNgramLanguageModel: String, n: Int = 5, d: Double = 0.75, alpha: Float = 0.5) {
                 self.baseNgramLanguageModel = baseNgramLanguageModel
@@ -235,7 +244,8 @@ public struct ConvertRequestOptions: Sendable {
             weightURL: URL(fileURLWithPath: ""),
             inferenceLimit: 10,
             requestRichCandidates: false,
-            versionDependentMode: .v3(.init())
+            versionDependentMode: .v3(.init()),
+            backend: .llama
         )
 
         /// activate *Zenzai* - Neural Kana-Kanji Conversiion Engine
@@ -245,14 +255,15 @@ public struct ConvertRequestOptions: Sendable {
         ///    - requestRichCandidates: when this flag is true, the converter spends more time but generate richer N-Best candidates for candidate list view. Usually this option is not recommended for live conversion.
         ///    - personalizationMode: values for personalization.
         ///    - versionDependentMode: specify zenz model version and its configuration.
-        public static func on(weight: URL, inferenceLimit: Int = 10, requestRichCandidates: Bool = false, personalizationMode: PersonalizationMode?, versionDependentMode: ZenzaiVersionDependentMode = .v3(.init())) -> Self {
+        public static func on(weight: URL, inferenceLimit: Int = 10, requestRichCandidates: Bool = false, personalizationMode: PersonalizationMode?, versionDependentMode: ZenzaiVersionDependentMode = .v3(.init()), backend: Backend = .llama) -> Self {
             ZenzaiMode(
                 enabled: true,
                 weightURL: weight,
                 inferenceLimit: inferenceLimit,
                 requestRichCandidates: requestRichCandidates,
                 personalizationMode: personalizationMode,
-                versionDependentMode: versionDependentMode
+                versionDependentMode: versionDependentMode,
+                backend: backend
             )
         }
         var enabled: Bool
@@ -261,5 +272,6 @@ public struct ConvertRequestOptions: Sendable {
         var requestRichCandidates: Bool
         var personalizationMode: PersonalizationMode?
         var versionDependentMode: ZenzaiVersionDependentMode
+        var backend: Backend
     }
 }

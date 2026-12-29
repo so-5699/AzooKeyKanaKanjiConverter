@@ -17,7 +17,9 @@ var dependencies: [Package.Dependency] = [
     .package(url: "https://github.com/apple/swift-algorithms", from: "1.0.0"),
     .package(url: "https://github.com/apple/swift-collections", from: "1.0.0"),
     .package(url: "https://github.com/apple/swift-argument-parser", .upToNextMajor(from: "1.0.0")),
-    .package(url: "https://github.com/ensan-hcl/swift-tokenizers", from: "0.0.1")
+    .package(url: "https://github.com/ensan-hcl/swift-tokenizers", from: "0.0.1"),
+    // ZenzInferバックエンド用 (trait `ZenzInfer` 有効時・Appleプラットフォームのみ使用)
+    .package(url: "https://github.com/nuskey8/ZenzInfer", from: "0.1.0")
 ]
 
 var efficientNGramDependencies: [Target.Dependency] = [
@@ -157,6 +159,7 @@ if ProcessInfo.processInfo.environment["AZK_LOCAL_ZENZ_FRAMEWORK"] == "1" {
 }
 swiftSettings.append(.define("AZKZenzFramework", .when(platforms: frameworkPlatforms)))
 neuralDependencies.append(.target(name: "ZenzBackend", condition: .when(platforms: frameworkPlatforms, traits: zenzTraits)))
+neuralDependencies.append(.product(name: "ZenzInfer", package: "ZenzInfer", condition: .when(platforms: frameworkPlatforms, traits: ["ZenzInfer"])))
 #endif
 #if os(Linux) || os(Windows)
 targets.append(.systemLibrary(name: "llama.cpp"))
@@ -204,6 +207,7 @@ let package = Package(
     traits: [
         .trait(name: "Zenzai"),
         .trait(name: "ZenzaiCPU"),
+        .trait(name: "ZenzInfer"),
         .default(enabledTraits: [])
     ],
     dependencies: dependencies,
