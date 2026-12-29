@@ -19,7 +19,7 @@ var dependencies: [Package.Dependency] = [
     .package(url: "https://github.com/apple/swift-argument-parser", .upToNextMajor(from: "1.0.0")),
     .package(url: "https://github.com/ensan-hcl/swift-tokenizers", from: "0.0.1"),
     // ZenzInferバックエンド用 (trait `ZenzInfer` 有効時・Appleプラットフォームのみ使用)
-    .package(url: "https://github.com/nuskey8/ZenzInfer", revision: "d9d399f3f57fe7db9c5bd983c20f917b527a757c")
+    .package(url: "https://github.com/nuskey8/ZenzInfer", from: "0.1.0")
 ]
 
 var efficientNGramDependencies: [Target.Dependency] = [
