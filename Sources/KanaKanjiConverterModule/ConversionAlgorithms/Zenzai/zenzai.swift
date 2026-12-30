@@ -342,7 +342,8 @@ extension Kana2Kanji {
             } else if constraint.isEmpty {
                 draftResult = self.kana2lattice_all(
                     latticeInputData,
-                    N_best: 2,
+                    // ZenzInferバックエンドはスコア救済で候補全体を比べるため広めに取る
+                    N_best: backend == .zenzInfer ? 10 : 2,
                     needTypoCorrection: false,
                     preprocessedLattice: preprocessedLattice,
                     dicdataStoreState: dicdataStoreState
@@ -426,9 +427,13 @@ extension Kana2Kanji {
                     )
                 }
                 let reviewResult = zenz.candidateEvaluate(
-                    convertTarget: inputData.convertTarget,
-                    convertTargetCursorPosition: zenzInputCursorPosition,
-                    candidates: [candidate],
+                        convertTarget: inputData.convertTarget,
+                        convertTargetCursorPosition: zenzInputCursorPosition,
+                        // ZenzInferバックエンドではスコア救済が候補全体を必要とするため、
+                        // 評価対象の候補を先頭にした全件を渡す (評価器は先頭を評価する)
+                        candidates: backend == .zenzInfer
+                            ? [candidate] + candidates.enumerated().filter { $0.offset != index }.map { $0.element }
+                            : [candidate],
                     requestRichCandidates: requestRichCandidates,
                     prefixConstraint: constraint,
                     personalizationMode: personalizationMode,
