@@ -117,6 +117,23 @@ package final class Zenz {
         self.inferenceLock.withLock {
             if backend == .zenzInfer {
                 #if ZenzInfer
+                // パーソナライゼーション未指定時は、llama経路と同じ判断手続きの
+                // ZenzInfer版評価器を使う。指定時はscore方式へフォールバックする。
+                if personalizationMode == nil,
+                   let engine = self.zenzInferEngineIfAvailable(),
+                   let candidate = candidates.first {
+                    return ZenzInferCandidateEvaluator.evaluate(
+                        engine: engine,
+                        input: convertTarget.toKatakana(),
+                        inputCursorPosition: convertTargetCursorPosition,
+                        candidate: candidate,
+                        requestRichCandidates: requestRichCandidates,
+                        prefixConstraint: prefixConstraint,
+                        versionDependentConfig: versionDependentConfig,
+                        memoizationCache: memoizationCache,
+                        previousEvaluationPrompt: &previousEvaluationPrompt
+                    )
+                }
                 return self.evaluateWithZenzInfer(
                     convertTarget: convertTarget,
                     candidates: candidates,
