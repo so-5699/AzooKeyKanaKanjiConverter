@@ -22,6 +22,7 @@ import ZenzInfer
 struct ZenzInferCandidateEvaluator {
     static func evaluate(
         engine: ZenzEngine,
+        eosToken: UInt16,
         input: String,
         inputCursorPosition: Int? = nil,
         candidate: Candidate,
@@ -37,6 +38,7 @@ struct ZenzInferCandidateEvaluator {
               input.count >= fixedPrefix.rubyCount else {
             return self.evaluateAsIs(
                 engine: engine,
+                eosToken: eosToken,
                 input: input,
                 inputCursorPosition: inputCursorPosition,
                 candidate: candidate,
@@ -56,7 +58,8 @@ struct ZenzInferCandidateEvaluator {
         remainingConstraint.fixedPrefix = nil
         let result = self.evaluateAsIs(
             engine: engine,
-            input: String(input.dropFirst(fixedPrefix.rubyCount)),
+                eosToken: eosToken,
+                input: String(input.dropFirst(fixedPrefix.rubyCount)),
             inputCursorPosition: inputCursorPosition.map { $0 - fixedPrefix.rubyCount },
             candidate: remainingCandidate,
             requestRichCandidates: requestRichCandidates,
@@ -70,6 +73,7 @@ struct ZenzInferCandidateEvaluator {
 
     private static func evaluateAsIs(
         engine: ZenzEngine,
+        eosToken: UInt16,
         input: String,
         inputCursorPosition: Int? = nil,
         candidate: Candidate,
@@ -145,9 +149,7 @@ struct ZenzInferCandidateEvaluator {
             }
             return candidateTokens[..<index].flatMap { (try? engine.piece($0)) ?? [] }
         }
-        guard let eosToken = self.eosToken(engine: engine) else {
-            return .error
-        }
+        
 
         // 前回の評価とプロンプトが同じ場合、前方一致する制約済み接頭辞は再判定しない
         let addressedTokens: [UInt16]
@@ -330,7 +332,7 @@ struct ZenzInferCandidateEvaluator {
     private static func textTokens(engine: ZenzEngine, _ text: String, kana: Bool) -> [UInt16]? {
         var tokens: [UInt16] = []
         for character in text {
-            if character == "\n" || character == "\r" {
+            if character == "\n" || character == "\r" || character == "\r\n" {
                 continue
             }
             // マーカー類はテキスト規則ではなくマーカーとして扱う
@@ -362,29 +364,19 @@ struct ZenzInferCandidateEvaluator {
         return tokens
     }
 
-    private static var eosTokenCache: [ObjectIdentifier: UInt16] = [:]
-    private static let eosTokenCacheLock = NSLock()
-
-    /// モデルのEOSトークン ("</s>" のピースを持つトークン) を探す。
-    /// エンジンごとに1回だけ全語彙を走査し、結果をキャッシュする。
-    private static func eosToken(engine: ZenzEngine) -> UInt16? {
-        let key = ObjectIdentifier(engine)
-        if let cached = self.eosTokenCacheLock.withLock({ self.eosTokenCache[key] }) {
-            return cached
-        }
-        var found: UInt16?
+    /// モデルのEOSトークン ("</s>" のピースを持つトークン) を全語彙走査で探す。
+    /// キャッシュは持たない。呼び出し側 (`Zenz`) がインスタンスプロパティに
+    /// 結果を保持し、エンジンごとに1回だけこの探索が走るようにする。
+    /// 以前はstatic辞書に `ObjectIdentifier(engine)` をキーとして保持していたが、
+    /// エンジン解放後に同じアドレスへ別モデルが確保されると古いEOSを誤って返す
+    /// リスクがあるため廃止した。
+    static func findEosToken(engine: ZenzEngine) -> UInt16? {
         for id in 0 ..< engine.vocabSize where id <= Int(UInt16.max) {
             if let piece = try? engine.piece(UInt16(id)), piece == [0x3C, 0x2F, 0x73, 0x3E] {
-                found = UInt16(id)
-                break
+                return UInt16(id)
             }
         }
-        if let found {
-            self.eosTokenCacheLock.withLock {
-                self.eosTokenCache[key] = found
-            }
-        }
-        return found
+        return nil
     }
 
     /// 候補テキストのトークン列と、各トークンの由来する文字のバイト範囲 (原文UTF-8)。
@@ -420,7 +412,7 @@ struct ZenzInferCandidateEvaluator {
             defer {
                 offset += byteCount
             }
-            if character == "\n" || character == "\r" {
+            if character == "\n" || character == "\r" || character == "\r\n" {
                 continue
             }
             let charTokens: [UInt16]?
@@ -466,7 +458,7 @@ struct ZenzInferCandidateEvaluator {
     private static func normalizeForTokenBytes(_ text: String) -> String {
         var result = ""
         for character in text {
-            if character == "\n" || character == "\r" {
+            if character == "\n" || character == "\r" || character == "\r\n" {
                 continue
             }
             if character == " " {
