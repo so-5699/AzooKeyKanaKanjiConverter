@@ -41,6 +41,12 @@ package final class Zenz {
     #if ZenzInfer
     private var zenzInferEngine: ZenzEngine?
     private var zenzInferEngineUnavailable = false
+    /// ZenzInferエンジンのEOSトークンIDと、その探索が済んだかどうか。
+    /// エンジンを保持するこのインスタンス自身に持たせることで、キャッシュの
+    /// 寿命がエンジンと一致する (static辞書 + ObjectIdentifierキーでは、解放後の
+    /// アドレス再利用で別モデルのEOSを誤って返すリスクがあった)。
+    private var zenzInferEosToken: UInt16?
+    private var zenzInferEosTokenResolved = false
     #endif
 
     package static func shared(resourceURL: URL) throws -> Zenz {
@@ -95,6 +101,18 @@ package final class Zenz {
             return nil
         }
     }
+
+    /// EOSトークンIDを解決し、このインスタンスにキャッシュして返す。
+    /// 呼び出しは `candidateEvaluate` の `inferenceLock` 内でのみ行われるため、
+    /// キャッシュへのアクセスは常に直列化されており追加のロックは不要。
+    func resolvedZenzInferEosToken(engine: ZenzEngine) -> UInt16? {
+        if self.zenzInferEosTokenResolved {
+            return self.zenzInferEosToken
+        }
+        self.zenzInferEosToken = ZenzInferCandidateEvaluator.findEosToken(engine: engine)
+        self.zenzInferEosTokenResolved = true
+        return self.zenzInferEosToken
+    }
     #endif
 
     package func endSession() {
@@ -122,8 +140,14 @@ package final class Zenz {
                 if personalizationMode == nil,
                    let engine = self.zenzInferEngineIfAvailable(),
                    let candidate = candidates.first {
+                    // EOSが見つからない場合は従来どおり評価エラーとして扱う。
+                    // この解決は inferenceLock 内で行われる (本メソッド全体がロック内)。
+                    guard let eosToken = self.resolvedZenzInferEosToken(engine: engine) else {
+                        return .error
+                    }
                     return ZenzInferCandidateEvaluator.evaluate(
                         engine: engine,
+                        eosToken: eosToken,
                         input: convertTarget.toKatakana(),
                         inputCursorPosition: convertTargetCursorPosition,
                         candidate: candidate,
