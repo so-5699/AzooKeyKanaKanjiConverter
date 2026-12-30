@@ -207,7 +207,7 @@ struct ZenzInferCandidateEvaluator {
         for index in addressedTokens.count ..< candidateTokens.count {
             let logits: [Float]
             do {
-                logits = try engine.evaluate(tokens: promptTokens + candidateTokens[..<index])
+                logits = try engine.evaluate(promptTokens + candidateTokens[..<index])
             } catch {
                 debug("ZenzInfer evaluate: evaluation failed: \(error)")
                 return .error
