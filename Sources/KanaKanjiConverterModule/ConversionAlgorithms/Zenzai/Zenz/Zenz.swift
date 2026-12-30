@@ -84,8 +84,9 @@ package final class Zenz {
             return nil
         }
         do {
-            // contextはllama経路の n_ctx=512 に合わせて512にする
-            let engine = try ZenzEngine(modelPath: self.modelPath, threads: 4, context: 512)
+            // contextはモデルの上限 (zenz-v3.5-xsmallは256) に合わせる。
+            // 上限を超えると zenz_open が InvalidContext で失敗し、評価が一切動かなくなる。
+            let engine = try ZenzEngine(modelPath: self.modelPath, threads: 4, context: 256)
             self.zenzInferEngine = engine
             return engine
         } catch {
