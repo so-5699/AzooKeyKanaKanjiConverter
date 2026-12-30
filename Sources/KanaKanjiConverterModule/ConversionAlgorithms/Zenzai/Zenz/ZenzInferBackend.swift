@@ -5,20 +5,22 @@ import ZenzInfer
 
 /// ZenzInferバックエンドによる候補評価。
 ///
-/// ZenzInferの公開APIは `convert` (読み→変換文の全文生成) と `score` (候補群のlog確率)
-/// のみで、llama経路の `ZenzCandidateEvaluator` が必要とする
-/// 「トークン単位のlogits・語彙全体のargmax・KVキャッシュのシーケンス操作」は提供されない。
-/// そのためこのバックエンドは評価方式そのものを置き換える:
+/// リリース版 (llama経路) の `ZenzCandidateEvaluator` は、ラティス探索の各ノードで
+/// トークン単位のlogitsを読みながら候補を審査する方式だが、ZenzInferの公開APIに
+/// その形の組み込み手段はない。そのためこのバックエンドは、ZenzInferの `score`
+/// (候補群のlog確率を一括で返すAPI) を使った候補の再採点で評価を置き換える:
 ///
-/// 1. 辞書ラティスの最良候補と、`convert` の全文生成結果を比較する
-/// 2. 一致すれば `.pass`、異なれば生成結果を `.wholeResult` 制約として返し、
-///    既存の `all_zenzai` ループにラティス再構築を委ねる
+/// 1. 辞書ラティスの候補の上位 (重複を除いて最大10件) を `score` で採点する
+/// 2. 最高スコアの候補が辞書の最良候補と一致すれば `.pass`、異なれば勝者を
+///    `.wholeResult` 制約として返し、既存の `all_zenzai` ループにラティス再構築を委ねる
+///
+/// 勝者は必ず辞書候補の中から選ばれるため、生成方式 (旧実装の `convert`) と違い、
+/// 辞書にない文字列が結果になることはない。
 ///
 /// 制限 (llama経路との差分):
+/// - 探索の途中での採点は行わず、最終候補の並び替えのみを行う
 /// - rich候補 (alternativeConstraints) は生成しない
 /// - personalizationMode (EfficientNGramによるlogit補正) は適用されない
-/// - prefixConstraint は convert 側に渡せないため、制約付き再評価でも全文生成からやり直す
-///   (同じ制約が2回続けば all_zenzai 側のガードで打ち切られる)
 /// - 入力予測 (predictNextInputText) と typo候補生成は llama経路専用のまま
 extension Zenz {
     func evaluateWithZenzInfer(
@@ -52,16 +54,25 @@ extension Zenz {
             // ZenzInferのREADME/テストは読みをひらがなで渡す形式。
             // AZKKC内部の入力はカタカナ化されているため、ひらがなへ戻して渡す。
             let reading = convertTarget.toKatakana().toHiragana()
-            let converted = try engine.convert(reading: reading, context: context)
-            if converted.isEmpty {
-                return .error
-            }
-            if converted == candidate.text {
+            var seen = Set<String>()
+            let candidateTexts = Array(candidates.compactMap { (c: Candidate) -> String? in
+                seen.insert(c.text).inserted ? c.text : nil
+            }.prefix(10))
+            if candidateTexts.count <= 1 {
                 return .pass(score: 0, alternativeConstraints: [])
             }
-            return .wholeResult(converted)
+            let scores = try engine.score(reading: reading, candidates: candidateTexts, context: context)
+            guard scores.count == candidateTexts.count,
+                  let bestIndex = scores.indices.max(by: { scores[$0].logProbability < scores[$1].logProbability }) else {
+                return .error
+            }
+            let winner = candidateTexts[bestIndex]
+            if winner == candidate.text {
+                return .pass(score: 0, alternativeConstraints: [])
+            }
+            return .wholeResult(winner)
         } catch {
-            debug("Zenz: ZenzInfer convert failed: \(error)")
+            debug("Zenz: ZenzInfer score failed: \(error)")
             return .error
         }
     }
