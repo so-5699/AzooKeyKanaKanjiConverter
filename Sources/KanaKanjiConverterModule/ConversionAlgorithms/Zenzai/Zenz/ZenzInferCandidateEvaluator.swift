@@ -15,8 +15,8 @@ import ZenzInfer
 ///
 /// llama経路との意図的な違い:
 /// - プロンプト先頭のBOSは付けない (ZenzInfer内部の慣例に合わせる)
-/// - addressed prefixのlogits再利用は行わない。代わりに evaluate() の
-///   内部KVキャッシュが接頭辞を再利用する。判断結果は変わらない
+/// - addressed prefixの再判定スキップはllama版と同様に行う。logits自体は
+///   evaluate() の内部KVキャッシュが接頭辞を再利用して得る
 /// - パーソナライゼーション (n-gramによるlogit調整) は未対応。
 ///   呼び出し側は personalizationMode != nil の場合にscore方式へフォールバックする
 struct ZenzInferCandidateEvaluator {
@@ -105,6 +105,7 @@ struct ZenzInferCandidateEvaluator {
         }
         let cacheKey = ZenzEvaluationCacheKey(
             prompt: prompt,
+            backendTag: "zenzInfer",
             candidateTextForEvaluation: candidateTextForEvaluation,
             originalCandidateText: candidate.text,
             prefixConstraint: prefixConstraint,
@@ -130,9 +131,19 @@ struct ZenzInferCandidateEvaluator {
         }
 
         guard let promptTokens = self.promptTokens(engine: engine, prompt: prompt),
-              let candidateTokens = self.textTokens(engine: engine, candidateTextForEvaluation, kana: false) else {
+              let candidateTokenization = self.candidateTokenization(engine: engine, candidateTextForEvaluation) else {
             debug("ZenzInfer evaluate: tokenization failed")
             return .error
+        }
+        let candidateTokens = candidateTokenization.tokens
+        // トークン index 直前までの候補接頭辞を、可能な限り原文のバイト列で返す。
+        // トークン化時の正規化 (全角英数の半角化など) で化けた文字を制約や結果に
+        // 混ぜないため。文字境界に一致しない場合はピースの連結にフォールバックする。
+        func prefixBytes(upToToken index: Int) -> [UInt8] {
+            if candidateTokenization.isCleanBoundary(before: index), index > 0 {
+                return Array(candidateTextForEvaluation.utf8.prefix(candidateTokenization.byteEnds[index - 1]))
+            }
+            return candidateTokens[..<index].flatMap { (try? engine.piece($0)) ?? [] }
         }
         guard let eosToken = self.eosToken(engine: engine) else {
             return .error
@@ -162,7 +173,7 @@ struct ZenzInferCandidateEvaluator {
                 data: candidate.data,
                 text: candidate.text,
                 tokenByteCounts: tokenByteCounts,
-                normalize: self.normalizeForModel
+                normalize: self.normalizeForTokenBytes
             )
         } else {
             nil
@@ -224,8 +235,7 @@ struct ZenzInferCandidateEvaluator {
             } ?? false
             if maxItem.token != tokenID, !continuesUserWord {
                 if maxItem.token == eosToken {
-                    let prefixBytes = candidateTokens[..<index].flatMap { (try? engine.piece($0)) ?? [] }
-                    return finish(.wholeResult(String(decoding: prefixBytes, as: UTF8.self)))
+                    return finish(.wholeResult(String(decoding: prefixBytes(upToToken: index), as: UTF8.self)))
                 }
                 let learnedPriority = learnedTokenPriorities.map {
                     index < $0.count ? $0[index] : 0
@@ -234,17 +244,16 @@ struct ZenzInferCandidateEvaluator {
                 let preferLearnedToken = learnedPriority > 0
                     && logits[Int(tokenID)] + learnedPriority > maxItem.logit
                 if !preferLearnedToken {
-                    let prefixBytes = candidateTokens[..<index].flatMap { (try? engine.piece($0)) ?? [] }
                     let maxPiece = (try? engine.piece(maxItem.token)) ?? []
-                    return finish(.fixRequired(prefixConstraint: prefixBytes + maxPiece))
+                    return finish(.fixRequired(prefixConstraint: prefixBytes(upToToken: index) + maxPiece))
                 }
             } else if !continuesUserWord, requestRichCandidates {
-                let prefixBytes = candidateTokens[..<index].flatMap { (try? engine.piece($0)) ?? [] }
+                let prefix = prefixBytes(upToToken: index)
                 for item in top.dropFirst() {
                     let piece = (try? engine.piece(item.token)) ?? []
                     alternatives.append((
                         probabilityRatio: expf(item.logit - maxItem.logit),
-                        constraint: prefixBytes + piece
+                        constraint: prefix + piece
                     ))
                 }
             }
@@ -353,14 +362,94 @@ struct ZenzInferCandidateEvaluator {
         return tokens
     }
 
+    private static var eosTokenCache: [ObjectIdentifier: UInt16] = [:]
+    private static let eosTokenCacheLock = NSLock()
+
     /// モデルのEOSトークン ("</s>" のピースを持つトークン) を探す。
+    /// エンジンごとに1回だけ全語彙を走査し、結果をキャッシュする。
     private static func eosToken(engine: ZenzEngine) -> UInt16? {
-        for token in 0 ..< UInt16(min(engine.vocabSize, 4096)) {
-            if let piece = try? engine.piece(token), piece == [0x3C, 0x2F, 0x73, 0x3E] {
-                return token
+        let key = ObjectIdentifier(engine)
+        if let cached = self.eosTokenCacheLock.withLock({ self.eosTokenCache[key] }) {
+            return cached
+        }
+        var found: UInt16?
+        for id in 0 ..< engine.vocabSize where id <= Int(UInt16.max) {
+            if let piece = try? engine.piece(UInt16(id)), piece == [0x3C, 0x2F, 0x73, 0x3E] {
+                found = UInt16(id)
+                break
             }
         }
-        return nil
+        if let found {
+            self.eosTokenCacheLock.withLock {
+                self.eosTokenCache[key] = found
+            }
+        }
+        return found
+    }
+
+    /// 候補テキストのトークン列と、各トークンの由来する文字のバイト範囲 (原文UTF-8)。
+    private struct CandidateTokenization {
+        var tokens: [UInt16] = []
+        var byteStarts: [Int] = []
+        var byteEnds: [Int] = []
+        /// 改行を含む場合はピース連結にフォールバックさせる
+        var forcePiecewise = false
+
+        /// トークン index の直前が文字境界に一致するか (原文バイト列で切り取れるか)
+        func isCleanBoundary(before index: Int) -> Bool {
+            if index == 0 {
+                return true
+            }
+            if forcePiecewise {
+                return false
+            }
+            if index >= tokens.count {
+                return true
+            }
+            return byteStarts[index] == byteEnds[index - 1]
+        }
+    }
+
+    /// 候補テキストを .textモード相当でトークン化し、由来する文字の範囲も記録する。
+    private static func candidateTokenization(engine: ZenzEngine, _ text: String) -> CandidateTokenization? {
+        var result = CandidateTokenization()
+        result.forcePiecewise = text.contains("\n") || text.contains("\r")
+        var offset = 0
+        for character in text {
+            let byteCount = character.utf8.count
+            defer {
+                offset += byteCount
+            }
+            if character == "\n" || character == "\r" {
+                continue
+            }
+            let charTokens: [UInt16]?
+            if let scalar = character.unicodeScalars.first,
+               character.unicodeScalars.count == 1,
+               (0xEE00 ... 0xEE08).contains(scalar.value) {
+                charTokens = try? engine.tokenize(String(character))
+            } else {
+                var string = String(character)
+                if character == " " {
+                    string = "\u{3000}"
+                } else if let scalar = character.unicodeScalars.first, character.unicodeScalars.count == 1 {
+                    let value = scalar.value
+                    if (0xFF01 ... 0xFF5E).contains(value), let halfwidth = UnicodeScalar(value - 0xFEE0) {
+                        string = String(halfwidth)
+                    }
+                }
+                charTokens = try? engine.tokenize(string)
+            }
+            guard let charTokens else {
+                return nil
+            }
+            for token in charTokens {
+                result.tokens.append(token)
+                result.byteStarts.append(offset)
+                result.byteEnds.append(offset + byteCount)
+            }
+        }
+        return result
     }
 
     // MARK: - llama経路と共通の補助
@@ -369,6 +458,29 @@ struct ZenzInferCandidateEvaluator {
 
     private static func normalizeForModel(_ text: String) -> String {
         text.replacingOccurrences(of: " ", with: "\u{3000}").replacingOccurrences(of: "\n", with: "")
+    }
+
+    /// トークン化後のピースのバイト数と一致する正規化。
+    /// 改行除去・半角空白の全角化に加えて全角英数を半角にする
+    /// (ひらがな→カタカナはバイト数が変わらないため不要)。
+    private static func normalizeForTokenBytes(_ text: String) -> String {
+        var result = ""
+        for character in text {
+            if character == "\n" || character == "\r" {
+                continue
+            }
+            if character == " " {
+                result.append("\u{3000}")
+                continue
+            }
+            if let scalar = character.unicodeScalars.first, character.unicodeScalars.count == 1,
+               (0xFF01 ... 0xFF5E).contains(scalar.value), let halfwidth = UnicodeScalar(scalar.value - 0xFEE0) {
+                result.append(Character(halfwidth))
+                continue
+            }
+            result.append(character)
+        }
+        return result
     }
 
     private static func appendingLeftSideContext(_ text: String, to config: ConvertRequestOptions.ZenzaiVersionDependentMode) -> ConvertRequestOptions.ZenzaiVersionDependentMode {
