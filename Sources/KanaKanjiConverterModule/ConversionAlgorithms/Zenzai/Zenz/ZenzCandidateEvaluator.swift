@@ -25,6 +25,9 @@ struct ZenzEvaluationCacheKey: Sendable, Equatable, Hashable {
     }
 
     var prompt: String
+    /// 評価したバックエンドの区別。llamaとZenzInferで同じキャッシュを使う場合に
+    /// 結果が混ざらないようにするためのもので、llama経路はデフォルト値を使う。
+    var backendTag: String = "llama"
     var candidateTextForEvaluation: String
     var originalCandidateText: String
     var prefixConstraint: Kana2Kanji.PrefixConstraint
