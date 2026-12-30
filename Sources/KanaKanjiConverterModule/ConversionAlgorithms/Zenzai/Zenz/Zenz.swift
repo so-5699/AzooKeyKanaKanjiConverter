@@ -113,6 +113,66 @@ package final class Zenz {
         self.zenzInferEosTokenResolved = true
         return self.zenzInferEosToken
     }
+
+    /// スコア救済: なぞり方式の評価器が `.pass` させた候補について、候補全体の
+    /// 合計スコア (ZenzInferの `score`) を比べ直し、合計スコアで厳密に上回る
+    /// 別候補がいればその候補を `.wholeResult` として返す。救済しない場合は nil。
+    ///
+    /// なぞり方式は各トークン位置の予測で判定するため、合計スコアでは勝つ候補が
+    /// 1トークン目で僅差負けすると拾えない (例: ハシ＋右文脈「を渡る」で、合計では
+    /// 橋が勝つが1トークン目は「は」が僅差で勝ち、「はし」がそのまま通る)。
+    /// その取りこぼしへの保険として、スコア方式 (ZenzInferBackend) と同じ
+    /// プロンプト文脈で候補を採点し直す。
+    /// 呼び出しは `candidateEvaluate` の `inferenceLock` 内でのみ行われる。
+    private func scoreRescue(
+        engine: ZenzEngine,
+        convertTarget: String,
+        passedCandidate: Candidate,
+        candidates: [Candidate],
+        versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode
+    ) -> CandidateEvaluationResult? {
+        // ZenzInfer側の型はAZKKC側の `ZenzContext` と同名のため、モジュール名で修飾する
+        // (ZenzInferBackend.evaluateWithZenzInfer と同じ文脈の渡し方)
+        let context: ZenzInfer.ZenzContext
+        switch versionDependentConfig {
+        case .v3(let config):
+            context = ZenzInfer.ZenzContext(
+                before: config.leftSideContext,
+                after: config.rightSideContext,
+                profile: config.profile,
+                topic: config.topic,
+                style: config.style,
+                preference: config.preference
+            )
+        case .v2(let config):
+            context = ZenzInfer.ZenzContext(
+                before: config.leftSideContext,
+                profile: config.profile
+            )
+        }
+        var seen = Set<String>()
+        let candidateTexts = Array(candidates.compactMap { (c: Candidate) -> String? in
+            seen.insert(c.text).inserted ? c.text : nil
+        }.prefix(10))
+        guard candidateTexts.count > 1,
+              let passedIndex = candidateTexts.firstIndex(of: passedCandidate.text) else {
+            return nil
+        }
+        guard let scores = try? engine.score(
+            reading: convertTarget.toKatakana().toHiragana(),
+            candidates: candidateTexts,
+            context: context
+        ), scores.count == candidateTexts.count,
+              scores.allSatisfy({ $0.logProbability.isFinite }) else {
+            return nil
+        }
+        guard let bestIndex = scores.indices.max(by: { scores[$0].logProbability < scores[$1].logProbability }),
+              bestIndex != passedIndex,
+              scores[bestIndex].logProbability > scores[passedIndex].logProbability else {
+            return nil
+        }
+        return .wholeResult(candidateTexts[bestIndex])
+    }
     #endif
 
     package func endSession() {
@@ -145,7 +205,7 @@ package final class Zenz {
                     guard let eosToken = self.resolvedZenzInferEosToken(engine: engine) else {
                         return .error
                     }
-                    return ZenzInferCandidateEvaluator.evaluate(
+                    let result = ZenzInferCandidateEvaluator.evaluate(
                         engine: engine,
                         eosToken: eosToken,
                         input: convertTarget.toKatakana(),
@@ -157,6 +217,23 @@ package final class Zenz {
                         memoizationCache: memoizationCache,
                         previousEvaluationPrompt: &previousEvaluationPrompt
                     )
+                    // スコア救済は `.pass` のときだけ、制約がなく、比較できる候補が
+                    // 複数ある場合に限る。学習・ユーザ辞書由来の候補は、評価器本体が
+                    // 優先度を付けて通した可能性があるため救済の対象にしない。
+                    if case .pass = result,
+                       prefixConstraint.isEmpty, prefixConstraint.fixedPrefix == nil,
+                       candidates.count > 1,
+                       !candidate.data.contains(where: { !$0.metadata.isDisjoint(with: [.isLearned, .isFromUserDictionary]) }),
+                       let rescued = self.scoreRescue(
+                           engine: engine,
+                           convertTarget: convertTarget,
+                           passedCandidate: candidate,
+                           candidates: candidates,
+                           versionDependentConfig: versionDependentConfig
+                       ) {
+                        return rescued
+                    }
+                    return result
                 }
                 return self.evaluateWithZenzInfer(
                     convertTarget: convertTarget,
