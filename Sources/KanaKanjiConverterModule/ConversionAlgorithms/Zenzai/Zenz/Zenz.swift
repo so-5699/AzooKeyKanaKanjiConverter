@@ -114,6 +114,21 @@ package final class Zenz {
         return self.zenzInferEosToken
     }
 
+    /// 一時診断 (revert前提): スコア救済の実行記録を App Group の UserDefaults に残し、
+    /// 本体アプリのカスタムタブ管理画面から読めるようにする。
+    private func zenzRescueDebugLog(_ line: String) {
+        guard let defaults = UserDefaults(suiteName: "group.com.azooKey.keyboard") else {
+            return
+        }
+        let key = "zenzFullRescueDebug"
+        var text = defaults.string(forKey: key) ?? ""
+        text += (text.isEmpty ? "" : "\n") + line
+        if text.count > 12000 {
+            text = String(text.suffix(12000))
+        }
+        defaults.set(text, forKey: key)
+    }
+
     /// スコア救済: なぞり方式の評価器が `.pass` させた候補について、候補全体の
     /// 合計スコア (ZenzInferの `score`) を比べ直し、合計スコアで厳密に上回る
     /// 別候補がいればその候補を `.wholeResult` として返す。救済しない場合は nil。
@@ -156,6 +171,7 @@ package final class Zenz {
         }.prefix(10))
         guard candidateTexts.count > 1,
               let passedIndex = candidateTexts.firstIndex(of: passedCandidate.text) else {
+            self.zenzRescueDebugLog("rescue nil: candidateCount=\(candidateTexts.count)")
             return nil
         }
         guard let scores = try? engine.score(
@@ -164,11 +180,14 @@ package final class Zenz {
             context: context
         ), scores.count == candidateTexts.count,
               scores.allSatisfy({ $0.logProbability.isFinite }) else {
+            self.zenzRescueDebugLog("rescue nil: scoreFailed texts=\(candidateTexts)")
             return nil
         }
+        self.zenzRescueDebugLog("scores target=\(convertTarget) passed=\(passedCandidate.text)(\(passedIndex)) " + zip(candidateTexts, scores).map { "\($0)=\($1.logProbability)" }.joined(separator: ","))
         guard let bestIndex = scores.indices.max(by: { scores[$0].logProbability < scores[$1].logProbability }),
               bestIndex != passedIndex,
               scores[bestIndex].logProbability > scores[passedIndex].logProbability else {
+            self.zenzRescueDebugLog("rescue nil: bestNotBetter")
             return nil
         }
         return .wholeResult(candidateTexts[bestIndex])
@@ -217,11 +236,35 @@ package final class Zenz {
                         memoizationCache: memoizationCache,
                         previousEvaluationPrompt: &previousEvaluationPrompt
                     )
-                    // スコア救済は `.pass` のときだけ、制約がなく、比較できる候補が
-                    // 複数ある場合に限る。学習・ユーザ辞書由来の候補は、評価器本体が
+                    // スコア救済は `.pass` のときだけ、比較できる候補が複数ある場合に限る。
+                    // prefixConstraint はモデル自身の fixRequired 由来であり得るため、
+                    // ユーザ指定の fixedPrefix が無く、通った候補が現在の制約を満たす
+                    // 場合に救済する。学習・ユーザ辞書由来の候補は、評価器本体が
                     // 優先度を付けて通した可能性があるため救済の対象にしない。
+                    let rightContextForDebug: String
+                    switch versionDependentConfig {
+                    case .v3(let config):
+                        rightContextForDebug = config.rightSideContext
+                    case .v2:
+                        rightContextForDebug = ""
+                    }
+                    if !rightContextForDebug.isEmpty {
+                        let resultKind: String
+                        switch result {
+                        case .pass:
+                            resultKind = "pass"
+                        case .fixRequired:
+                            resultKind = "fixRequired"
+                        case .wholeResult(let text):
+                            resultKind = "wholeResult(\(text))"
+                        case .error:
+                            resultKind = "error"
+                        }
+                        self.zenzRescueDebugLog("eval target=\(convertTarget) right=\(rightContextForDebug) cand=\(candidate.text) result=\(resultKind) constraint=\(String(decoding: prefixConstraint.constraint, as: UTF8.self)) fixed=\(prefixConstraint.fixedPrefix != nil) count=\(candidates.count)")
+                    }
                     if case .pass = result,
-                       prefixConstraint.isEmpty, prefixConstraint.fixedPrefix == nil,
+                       prefixConstraint.fixedPrefix == nil,
+                       Array(candidate.text.utf8).starts(with: prefixConstraint.constraint),
                        candidates.count > 1,
                        !candidate.data.contains(where: { !$0.metadata.isDisjoint(with: [.isLearned, .isFromUserDictionary]) }),
                        let rescued = self.scoreRescue(
@@ -231,6 +274,7 @@ package final class Zenz {
                            candidates: candidates,
                            versionDependentConfig: versionDependentConfig
                        ) {
+                        self.zenzRescueDebugLog("rescue FIRED -> \(rescued)")
                         return rescued
                     }
                     return result
@@ -314,14 +358,14 @@ package final class Zenz {
     ) -> [ZenzaiTypoCandidate] {
         self.inferenceLock.withLock {
             guard let zenzContext else {
-                return []
+                return ""
             }
             return ZenzaiTypoCandidateGenerator.generate(
                 context: zenzContext,
                 leftSideContext: leftSideContext,
                 composingText: composingText,
                 inputStyle: inputStyle,
-                experimentalConfig: experimentalConfig,
+                experimentalConfig: ExperimentalTypoCorrectionConfig,
                 cache: cache
             )
         }
