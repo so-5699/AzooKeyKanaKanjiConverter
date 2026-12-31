@@ -358,14 +358,14 @@ package final class Zenz {
     ) -> [ZenzaiTypoCandidate] {
         self.inferenceLock.withLock {
             guard let zenzContext else {
-                return ""
+                return []
             }
             return ZenzaiTypoCandidateGenerator.generate(
                 context: zenzContext,
                 leftSideContext: leftSideContext,
                 composingText: composingText,
                 inputStyle: inputStyle,
-                experimentalConfig: ExperimentalTypoCorrectionConfig,
+                experimentalConfig: experimentalConfig,
                 cache: cache
             )
         }
