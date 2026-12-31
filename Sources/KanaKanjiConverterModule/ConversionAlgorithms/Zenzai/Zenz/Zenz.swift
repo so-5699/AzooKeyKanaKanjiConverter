@@ -114,15 +114,60 @@ package final class Zenz {
         return self.zenzInferEosToken
     }
 
+    /// 一時診断 (revert前提): 本体アプリ側の SharedStore.appGroupKey と同じ候補順で
+    /// App Group 名を解決する。AZKKC からは AzooKeyUtils を参照できないため、
+    /// 解決ロジックだけを複製している。サイドロード時は署名ツールが App Group を
+    /// Team ID 付きの名前に書き換えるため、固定名では共有先に届かない。
+    private static let zenzRescueDebugAppGroupKey: String = {
+        var appBundleURL = Bundle.main.bundleURL
+        if appBundleURL.pathExtension == "appex" {
+            // 拡張からは本体アプリのバンドルを辿る
+            appBundleURL = appBundleURL.deletingLastPathComponent().deletingLastPathComponent()
+        }
+        let appBundle = Bundle(url: appBundleURL)
+        var candidates: [String] = []
+        // 1. Info.plistのALTAppGroups (AltStore系ツールが書き込む)
+        if let groups = appBundle?.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] {
+            candidates.append(contentsOf: groups)
+        }
+        // 2. 内蔵プロビジョニングプロファイルのapplication-groups
+        if let data = try? Data(contentsOf: appBundleURL.appendingPathComponent("embedded.mobileprovision")),
+           let text = String(data: data, encoding: .isoLatin1),
+           let keyRange = text.range(of: "com.apple.security.application-groups"),
+           let arrayStart = text.range(of: "<array>", range: keyRange.upperBound..<text.endIndex),
+           let arrayEnd = text.range(of: "</array>", range: arrayStart.upperBound..<text.endIndex) {
+            var rest = text[arrayStart.upperBound..<arrayEnd.lowerBound]
+            while let open = rest.range(of: "<string>"),
+                  let close = rest.range(of: "</string>", range: open.upperBound..<rest.endIndex) {
+                candidates.append(String(rest[open.upperBound..<close.lowerBound]))
+                rest = rest[close.upperBound...]
+            }
+        }
+        // 3. 本体アプリのBundle ID末尾のTeam IDから推定する名前
+        if let bundleID = appBundle?.bundleIdentifier,
+           let team = bundleID.split(separator: ".").last, team.count == 10 {
+            candidates.append("group.com.azooKey.keyboard.\(team)")
+        }
+        // 4. 従来の名前 (通常のビルドはこちら)
+        candidates.append("group.com.azooKey.keyboard")
+        for candidate in candidates where FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil {
+            return candidate
+        }
+        return "group.com.azooKey.keyboard"
+    }()
+
     /// 一時診断 (revert前提): スコア救済の実行記録を App Group の UserDefaults に残し、
     /// 本体アプリのカスタムタブ管理画面から読めるようにする。
     private func zenzRescueDebugLog(_ line: String) {
-        guard let defaults = UserDefaults(suiteName: "group.com.azooKey.keyboard") else {
+        guard let defaults = UserDefaults(suiteName: Self.zenzRescueDebugAppGroupKey) else {
             return
         }
         let key = "zenzFullRescueDebug"
         var text = defaults.string(forKey: key) ?? ""
-        text += (text.isEmpty ? "" : "\n") + line
+        if text.isEmpty {
+            text = "appGroupKey=" + Self.zenzRescueDebugAppGroupKey
+        }
+        text += "\n" + line
         if text.count > 12000 {
             text = String(text.suffix(12000))
         }
