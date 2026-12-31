@@ -244,7 +244,7 @@ package final class Zenz {
                     let rightContextForDebug: String
                     switch versionDependentConfig {
                     case .v3(let config):
-                        rightContextForDebug = config.rightSideContext
+                        rightContextForDebug = config.rightSideContext ?? ""
                     case .v2:
                         rightContextForDebug = ""
                     }
