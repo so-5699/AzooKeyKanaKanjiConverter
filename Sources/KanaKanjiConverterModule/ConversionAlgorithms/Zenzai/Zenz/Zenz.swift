@@ -149,8 +149,8 @@ package final class Zenz {
                 rest = rest[close.upperBound...]
             }
            }
-        }}
-        // 3. 本体アプリのBundle ID末尾のTeam IDから推定する名前
+        }
+        // 3. 本体アプリのBundle ID末尾のTeam IDから推定する名
         if let bundleID = appBundle?.bundleIdentifier,
            let team = bundleID.split(separator: ".").last, team.count == 10 {
             candidates.append("group.com.azooKey.keyboard.\(team)")
