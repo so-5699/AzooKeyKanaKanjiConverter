@@ -426,6 +426,28 @@ extension Kana2Kanji {
                         )
                     )
                 }
+                // スコア救済の比較対象は、制約で絞られる前の候補一覧にする。
+                // 制約付きdraftの候補だけだと、文節の区切り方が違う候補
+                // (例: 「はし」に対する「橋」) が一覧から漏れてしまうため。
+                // 現在のdraftが制約なしの場合はその候補をそのまま使い、
+                // 制約付きの場合は制約なしのdraftを追加で構築して候補を得る。
+                let rescueCandidates: [Candidate]
+                if backend == .zenzInfer {
+                    if constraint.isEmpty {
+                        rescueCandidates = candidates
+                    } else {
+                        let unconstrainedDraft = self.kana2lattice_all(
+                            latticeInputData,
+                            N_best: 10,
+                            needTypoCorrection: false,
+                            preprocessedLattice: preprocessedLattice,
+                            dicdataStoreState: dicdataStoreState
+                        )
+                        rescueCandidates = unconstrainedDraft.result.getCandidateData().map(self.processClauseCandidate)
+                    }
+                } else {
+                    rescueCandidates = []
+                }
                 let reviewResult = zenz.candidateEvaluate(
                         convertTarget: inputData.convertTarget,
                         convertTargetCursorPosition: zenzInputCursorPosition,
@@ -434,6 +456,7 @@ extension Kana2Kanji {
                         candidates: backend == .zenzInfer
                             ? [candidate] + candidates.enumerated().filter { $0.offset != index }.map { $0.element }
                             : [candidate],
+                    rescueCandidates: rescueCandidates,
                     requestRichCandidates: requestRichCandidates,
                     prefixConstraint: constraint,
                     personalizationMode: personalizationMode,
