@@ -261,6 +261,18 @@ package final class Zenz {
                 #if ZenzInfer
                 // パーソナライゼーション未指定時は、llama経路と同じ判断手続きの
                 // ZenzInfer版評価器を使う。指定時はscore方式へフォールバックする。
+                // 一時診断 (revert前提): 右文脈がある評価では、経路の入口で
+                // ゲート条件 (パーソナライゼーション有無・エンジン可否) を記録する。
+                let entryRightContext: String
+                switch versionDependentConfig {
+                case .v3(let config):
+                    entryRightContext = config.rightSideContext ?? ""
+                case .v2:
+                    entryRightContext = ""
+                }
+                if !entryRightContext.isEmpty {
+                    self.zenzRescueDebugLog("enter target=\(convertTarget) personalization=\(personalizationMode != nil) engine=\(self.zenzInferEngineIfAvailable() != nil) count=\(candidates.count)")
+                }
                 if personalizationMode == nil,
                    let engine = self.zenzInferEngineIfAvailable(),
                    let candidate = candidates.first {
@@ -323,6 +335,9 @@ package final class Zenz {
                         return rescued
                     }
                     return result
+                }
+                if !entryRightContext.isEmpty {
+                    self.zenzRescueDebugLog("path=scoreFallback target=\(convertTarget)")
                 }
                 return self.evaluateWithZenzInfer(
                     convertTarget: convertTarget,
