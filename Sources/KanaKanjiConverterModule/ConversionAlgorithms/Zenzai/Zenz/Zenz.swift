@@ -131,10 +131,16 @@ package final class Zenz {
             candidates.append(contentsOf: groups)
         }
         // 2. 内蔵プロビジョニングプロファイルのapplication-groups
-        if let data = try? Data(contentsOf: appBundleURL.appendingPathComponent("embedded.mobileprovision")),
-           let text = String(data: data, encoding: .isoLatin1),
-           let keyRange = text.range(of: "com.apple.security.application-groups"),
-           let arrayStart = text.range(of: "<array>", range: keyRange.upperBound..<text.endIndex),
+        //    (拡張自身と本体アプリの両方を見る)
+        var profileBundleURLs = [Bundle.main.bundleURL]
+        if appBundleURL != Bundle.main.bundleURL {
+            profileBundleURLs.append(appBundleURL)
+        }
+        for profileBundleURL in profileBundleURLs {
+            if let data = try? Data(contentsOf: profileBundleURL.appendingPathComponent("embedded.mobileprovision")),
+               let text = String(data: data, encoding: .isoLatin1),
+               let keyRange = text.range(of: "com.apple.security.application-groups"),
+               let arrayStart = text.range(of: "<array>", range: keyRange.upperBound..<text.endIndex),
            let arrayEnd = text.range(of: "</array>", range: arrayStart.upperBound..<text.endIndex) {
             var rest = text[arrayStart.upperBound..<arrayEnd.lowerBound]
             while let open = rest.range(of: "<string>"),
@@ -142,7 +148,8 @@ package final class Zenz {
                 candidates.append(String(rest[open.upperBound..<close.lowerBound]))
                 rest = rest[close.upperBound...]
             }
-        }
+           }
+        }}
         // 3. 本体アプリのBundle ID末尾のTeam IDから推定する名前
         if let bundleID = appBundle?.bundleIdentifier,
            let team = bundleID.split(separator: ".").last, team.count == 10 {
@@ -155,6 +162,9 @@ package final class Zenz {
         }
         return "group.com.azooKey.keyboard"
     }()
+
+    /// 一時診断 (revert前提): 入口記録をプロセス内で1回だけに絞るためのフラグ。
+    private var zenzDiagEntryLogged = false
 
     /// 一時診断 (revert前提): スコア救済の実行記録を App Group の UserDefaults に残し、
     /// 本体アプリのカスタムタブ管理画面から読めるようにする。
@@ -261,17 +271,22 @@ package final class Zenz {
                 #if ZenzInfer
                 // パーソナライゼーション未指定時は、llama経路と同じ判断手続きの
                 // ZenzInfer版評価器を使う。指定時はscore方式へフォールバックする。
-                // 一時診断 (revert前提): 右文脈がある評価では、経路の入口で
-                // ゲート条件 (パーソナライゼーション有無・エンジン可否) を記録する。
-                let entryRightContext: String
-                switch versionDependentConfig {
-                case .v3(let config):
-                    entryRightContext = config.rightSideContext ?? ""
-                case .v2:
-                    entryRightContext = ""
-                }
-                if !entryRightContext.isEmpty {
-                    self.zenzRescueDebugLog("enter target=\(convertTarget) personalization=\(personalizationMode != nil) engine=\(self.zenzInferEngineIfAvailable() != nil) count=\(candidates.count)")
+                                // 一時診断 (revert前提): 経路の入口でゲート条件を1回だけ記録する。
+                // 右文脈の有無に依らず記録し、エンジン・EOS・候補数・右文脈の長さ・
+                // 解決済みApp Group名・コンテナ取得可否をまとめて残す。
+                if !self.zenzDiagEntryLogged {
+                    self.zenzDiagEntryLogged = true
+                    let entryRightLength: Int
+                    switch versionDependentConfig {
+                    case .v3(let config):
+                        entryRightLength = (config.rightSideContext ?? "").count
+                    case .v2:
+                        entryRightLength = -1
+                    }
+                    let entryEngine = self.zenzInferEngineIfAvailable()
+                    let entryEos = entryEngine.flatMap { self.resolvedZenzInferEosToken(engine: $0) } != nil
+                    let entryContainer = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.zenzRescueDebugAppGroupKey) != nil
+                    self.zenzRescueDebugLog("enter2 personalization=\(personalizationMode != nil) engine=\(entryEngine != nil) eos=\(entryEos) count=\(candidates.count) rightLen=\(entryRightLength) group=\(Self.zenzRescueDebugAppGroupKey) container=\(entryContainer)")
                 }
                 if personalizationMode == nil,
                    let engine = self.zenzInferEngineIfAvailable(),
@@ -335,9 +350,6 @@ package final class Zenz {
                         return rescued
                     }
                     return result
-                }
-                if !entryRightContext.isEmpty {
-                    self.zenzRescueDebugLog("path=scoreFallback target=\(convertTarget)")
                 }
                 return self.evaluateWithZenzInfer(
                     convertTarget: convertTarget,
