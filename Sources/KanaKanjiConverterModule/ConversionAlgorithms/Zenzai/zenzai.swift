@@ -430,7 +430,12 @@ extension Kana2Kanji {
                 // 制約付きdraftの候補だけだと、文節の区切り方が違う候補
                 // (例: 「はし」に対する「橋」) が一覧から漏れてしまうため。
                 // 現在のdraftが制約なしの場合はその候補をそのまま使い、
+                
                 // 制約付きの場合は制約なしのdraftを追加で構築して候補を得る。
+                // 追加の構築では preprocessedLattice を使い回さない。共有している
+                // Lattice のノード状態は制約付きdraftが書き換え済みであり、
+                // 使い回すと現在の draftResult 側の状態まで壊してしまうため、
+                // nil を渡して独立に構築する。
                 let rescueCandidates: [Candidate]
                 if backend == .zenzInfer {
                     if constraint.isEmpty {
@@ -440,7 +445,7 @@ extension Kana2Kanji {
                             latticeInputData,
                             N_best: 10,
                             needTypoCorrection: false,
-                            preprocessedLattice: preprocessedLattice,
+                            preprocessedLattice: nil,
                             dicdataStoreState: dicdataStoreState
                         )
                         rescueCandidates = unconstrainedDraft.result.getCandidateData().map(self.processClauseCandidate)
