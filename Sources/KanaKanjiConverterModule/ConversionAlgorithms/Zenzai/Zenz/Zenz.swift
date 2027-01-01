@@ -109,9 +109,14 @@ package final class Zenz {
         if self.zenzInferEosTokenResolved {
             return self.zenzInferEosToken
         }
-        self.zenzInferEosToken = ZenzInferCandidateEvaluator.findEosToken(engine: engine)
+        // 見つからなかった場合は「解決済み」にしない (失敗を固定すると、
+// 以後ずっと評価エラーで抜け続けるため)。次回呼び出しで再試行する。
+        guard let token = ZenzInferCandidateEvaluator.findEosToken(engine: engine) else {
+            return nil
+        }
+        self.zenzInferEosToken = token
         self.zenzInferEosTokenResolved = true
-        return self.zenzInferEosToken
+        return token
     }
 
     /// 一時診断 (revert前提): 本体アプリ側の SharedStore.appGroupKey と同じ候補順で
@@ -150,7 +155,7 @@ package final class Zenz {
             }
            }
         }
-        // 3. 本体アプリのBundle ID末尾のTeam IDから推定する名
+        // 3. 本体アプリのBundle ID末尾のTeam IDから推定する名前
         if let bundleID = appBundle?.bundleIdentifier,
            let team = bundleID.split(separator: ".").last, team.count == 10 {
             candidates.append("group.com.azooKey.keyboard.\(team)")
@@ -169,6 +174,18 @@ package final class Zenz {
     /// 一時診断 (revert前提): スコア救済の実行記録を App Group の UserDefaults に残し、
     /// 本体アプリのカスタムタブ管理画面から読めるようにする。
     private func zenzRescueDebugLog(_ line: String) {
+        // 拡張プロセス内の標準UserDefaultsにも必ず残す
+        // (App Group経由で届かない場合に「しんだん」候補から回収するため)。
+        let localKey = "zenzFullRescueDebugLocal"
+        var localText = UserDefaults.standard.string(forKey: localKey) ?? ""
+        if localText.isEmpty {
+            localText = "appGroupKey=" + Self.zenzRescueDebugAppGroupKey
+        }
+        localText += "\n" + line
+        if localText.count > 12000 {
+            localText = String(localText.suffix(12000))
+        }
+        UserDefaults.standard.set(localText, forKey: localKey)
         guard let defaults = UserDefaults(suiteName: Self.zenzRescueDebugAppGroupKey) else {
             return
         }
