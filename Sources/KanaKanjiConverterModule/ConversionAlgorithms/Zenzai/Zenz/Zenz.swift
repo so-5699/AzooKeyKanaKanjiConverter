@@ -216,6 +216,7 @@ package final class Zenz {
         convertTarget: String,
         passedCandidate: Candidate,
         candidates: [Candidate],
+        rescueCandidates: [Candidate] = [],
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode
     ) -> CandidateEvaluationResult? {
         // ZenzInfer側の型はAZKKC側の `ZenzContext` と同名のため、モジュール名で修飾する
@@ -237,10 +238,21 @@ package final class Zenz {
                 profile: config.profile
             )
         }
+        // 比較対象は、制約で絞られる前の候補一覧 (rescueCandidates) を優先する。
+        // 制約適用後の一覧だけでは、区切り方の違う候補が漏れるため。
+        // 読みが対象と完全一致する候補を先に並べ、上限は20件とする。
+        // 通った候補は比較の基準として必ず含める。
+        let source = rescueCandidates.isEmpty ? candidates : rescueCandidates
         var seen = Set<String>()
-        let candidateTexts = Array(candidates.compactMap { (c: Candidate) -> String? in
-            seen.insert(c.text).inserted ? c.text : nil
-        }.prefix(10))
+        let unique = source.filter { seen.insert($0.text).inserted }
+        let targetRuby = convertTarget.toKatakana()
+        let exactReading = unique.filter { $0.data.reduce(into: "") { $0 += $1.ruby } == targetRuby }
+        let otherReading = unique.filter { $0.data.reduce(into: "") { $0 += $1.ruby } != targetRuby }
+        var orderedTexts = (exactReading + otherReading).map(\.text)
+        if !orderedTexts.contains(passedCandidate.text) {
+            orderedTexts.insert(passedCandidate.text, at: 0)
+        }
+        let candidateTexts = Array(orderedTexts.prefix(20))
         guard candidateTexts.count > 1,
               let passedIndex = candidateTexts.firstIndex(of: passedCandidate.text) else {
             self.zenzRescueDebugLog("rescue nil: candidateCount=\(candidateTexts.count)")
@@ -275,6 +287,7 @@ package final class Zenz {
         convertTarget: String,
         convertTargetCursorPosition: Int? = nil,
         candidates: [Candidate],
+        rescueCandidates: [Candidate] = [],
         requestRichCandidates: Bool,
         prefixConstraint: Kana2Kanji.PrefixConstraint,
         personalizationMode: (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)?,
@@ -354,13 +367,13 @@ package final class Zenz {
                     if case .pass = result,
                        prefixConstraint.fixedPrefix == nil,
                        Array(candidate.text.utf8).starts(with: prefixConstraint.constraint),
-                       candidates.count > 1,
                        !candidate.data.contains(where: { !$0.metadata.isDisjoint(with: [.isLearned, .isFromUserDictionary]) }),
                        let rescued = self.scoreRescue(
                            engine: engine,
                            convertTarget: convertTarget,
                            passedCandidate: candidate,
                            candidates: candidates,
+                           rescueCandidates: rescueCandidates,
                            versionDependentConfig: versionDependentConfig
                        ) {
                         self.zenzRescueDebugLog("rescue FIRED -> \(rescued)")
