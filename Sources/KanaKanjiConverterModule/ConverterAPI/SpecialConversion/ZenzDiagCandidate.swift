@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUtils
 
 extension KanaKanjiConverter {
     /// 一時診断 (revert前提): 入力が「しんだん」のとき、キーボード拡張プロセス内に
