@@ -185,7 +185,9 @@ struct ZenzInferCandidateEvaluator {
         // 学習・ユーザ辞書の単語は先頭のtokenで採否を判断し、以降のtokenは表記のまま残す。
         // tokenByteCounts はこの分岐の中でしか使わないため、ここでだけ計算する
         // (通常の候補では全トークン分の piece 取得が丸ごと無駄になっていた)。
-        let userWordContinuations: [Bool]? = if candidate.data.contains(where: { !$0.metadata.isDisjoint(with: Self.userWordMetadata) }) {
+        // 学習・ユーザ辞書由来かどうかは、この先の2か所で使うため1回だけ調べる。
+        let hasUserWord = candidate.data.contains(where: { !$0.metadata.isDisjoint(with: Self.userWordMetadata) })
+        let userWordContinuations: [Bool]? = if hasUserWord {
             ZenzCandidateEvaluator.userWordContinuations(
                 data: candidate.data,
                 text: candidate.text,
@@ -196,7 +198,7 @@ struct ZenzInferCandidateEvaluator {
             nil
         }
         let learnedTokenPriorities: [Float]?
-        if candidate.data.contains(where: { !$0.metadata.isDisjoint(with: Self.userWordMetadata) }) {
+        if hasUserWord {
             let candidateLearnedTokens = candidate.data.flatMap { element -> [Float] in
                 let count = self.textTokens(engine: engine, element.word, kana: false)?.count ?? 0
                 return Array(
