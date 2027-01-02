@@ -222,7 +222,7 @@ package final class Zenz {
     }
     private func scoreRescue(
         engine: ZenzEngine,
-        convertTarget: String,
+        targetRuby: String,
         passedCandidate: Candidate,
         candidates: [Candidate],
         rescueCandidates: [Candidate] = [],
@@ -254,7 +254,6 @@ package final class Zenz {
         let source = rescueCandidates.isEmpty ? candidates : rescueCandidates
         var seen = Set<String>()
         let unique = source.filter { seen.insert($0.text).inserted }
-        let targetRuby = convertTarget.toKatakana()
         var exactReading: [Candidate] = []
         var otherReading: [Candidate] = []
         for candidate in unique {
@@ -318,7 +317,7 @@ package final class Zenz {
         convertTarget: String,
         convertTargetCursorPosition: Int? = nil,
         candidates: [Candidate],
-        rescueCandidates: [Candidate] = [],
+        rescueCandidates: () -> [Candidate] = { [] },
         requestRichCandidates: Bool,
         prefixConstraint: Kana2Kanji.PrefixConstraint,
         personalizationMode: (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)?,
@@ -340,10 +339,11 @@ package final class Zenz {
                     guard let eosToken = self.resolvedZenzInferEosToken(engine: engine) else {
                         return .error
                     }
+                    let targetRuby = convertTarget.toKatakana()
                     let result = ZenzInferCandidateEvaluator.evaluate(
                         engine: engine,
                         eosToken: eosToken,
-                        input: convertTarget.toKatakana(),
+                        input: targetRuby,
                         inputCursorPosition: convertTargetCursorPosition,
                         candidate: candidate,
                         requestRichCandidates: requestRichCandidates,
@@ -360,14 +360,14 @@ package final class Zenz {
                     // 優先度を付けて通した可能性があるため救済の対象にしない。
                     if case .pass = result,
                        prefixConstraint.fixedPrefix == nil,
-                       Array(candidate.text.utf8).starts(with: prefixConstraint.constraint),
+                       candidate.text.utf8.starts(with: prefixConstraint.constraint),
                        !candidate.data.contains(where: { !$0.metadata.isDisjoint(with: [.isLearned, .isFromUserDictionary]) }),
                        let rescued = self.scoreRescue(
                            engine: engine,
-                           convertTarget: convertTarget,
+                           targetRuby: targetRuby,
                            passedCandidate: candidate,
                            candidates: candidates,
-                           rescueCandidates: rescueCandidates,
+                           rescueCandidates: rescueCandidates(),
                            versionDependentConfig: versionDependentConfig
                        ) {
                         return rescued
