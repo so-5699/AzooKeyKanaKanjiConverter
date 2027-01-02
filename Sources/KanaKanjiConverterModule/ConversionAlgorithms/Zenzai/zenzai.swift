@@ -440,36 +440,41 @@ extension Kana2Kanji {
                 // Lattice のノード状態は制約付きdraftが書き換え済みであり、
                 // 使い回すと現在の draftResult 側の状態まで壊してしまうため、
                 // nil を渡して独立に構築する。
-                let rescueCandidates: [Candidate]
-                if backend == .zenzInfer {
-                    if let cached = cachedUnconstrainedCandidates {
-                        rescueCandidates = cached
-                    } else if constraint.isEmpty {
-                        rescueCandidates = candidates
-                        cachedUnconstrainedCandidates = candidates
-                    } else {
-                        let unconstrainedDraft = self.kana2lattice_all(
-                            latticeInputData,
-                            N_best: 10,
-                            needTypoCorrection: false,
-                            preprocessedLattice: nil,
-                            dicdataStoreState: dicdataStoreState
-                        )
-                        rescueCandidates = unconstrainedDraft.result.getCandidateData().map(self.processClauseCandidate)
-                        cachedUnconstrainedCandidates = rescueCandidates
-                    }
-                } else {
-                    rescueCandidates = []
-                }
                 let reviewResult = zenz.candidateEvaluate(
                         convertTarget: inputData.convertTarget,
                         convertTargetCursorPosition: zenzInputCursorPosition,
                         // ZenzInferバックエンドではスコア救済が候補全体を必要とするため、
                         // 評価対象の候補を先頭にした全件を渡す (評価器は先頭を評価する)
                         candidates: backend == .zenzInfer
-                            ? [candidate] + candidates.enumerated().filter { $0.offset != index }.map { $0.element }
+                            ? (index == 0 ? candidates : [candidate] + candidates.enumerated().filter { $0.offset != index }.map { $0.element })
                             : [candidate],
-                    rescueCandidates: rescueCandidates,
+                    rescueCandidates: {
+                        // スコア救済の比較対象は、実際に救済が走るときだけ必要になる。
+                        // 評価が .pass 以外で終わる場合やメモ化で済む場合に作っても
+                        // 捨てられるだけなので、構築はこのクロージャの中で遅延させる。
+                        // 構築結果は変換内のキャッシュへ入れ、2回目以降は使い回す。
+                        guard backend == .zenzInfer else {
+                            return []
+                        }
+                        if let cached = cachedUnconstrainedCandidates {
+                            return cached
+                        }
+                        let built: [Candidate]
+                        if constraint.isEmpty {
+                            built = candidates
+                        } else {
+                            let unconstrainedDraft = self.kana2lattice_all(
+                                latticeInputData,
+                                N_best: 10,
+                                needTypoCorrection: false,
+                                preprocessedLattice: nil,
+                                dicdataStoreState: dicdataStoreState
+                            )
+                            built = unconstrainedDraft.result.getCandidateData().map(self.processClauseCandidate)
+                        }
+                        cachedUnconstrainedCandidates = built
+                        return built
+                    },
                     requestRichCandidates: requestRichCandidates,
                     prefixConstraint: constraint,
                     personalizationMode: personalizationMode,
