@@ -19,6 +19,16 @@ import ZenzInfer
 ///   evaluate() の内部KVキャッシュが接頭辞を再利用して得る
 /// - パーソナライゼーション (n-gramによるlogit調整) は未対応。
 ///   呼び出し側は personalizationMode != nil の場合にscore方式へフォールバックする
+/// トークン化結果のキャッシュ。`Zenz` インスタンスが保持し、評価のたびに渡す。
+/// 呼び出しは `Zenz.candidateEvaluate` の `inferenceLock` 内でのみ行われるため、
+/// アクセスは常に直列化されており追加のロックは不要。寿命もエンジンと一致する。
+final class ZenzTokenizationCache {
+    /// プロンプトは入力が進めば文脈も変わるため、直近の1件だけを覚える。
+    var promptEntry: (prompt: String, tokens: [UInt16])?
+    /// 候補テキストのトークン化はテキストだけから決まるため、小さな辞書で覚える。
+    var candidateEntries: [String: ZenzInferCandidateEvaluator.CandidateTokenization] = [:]
+}
+
 struct ZenzInferCandidateEvaluator {
     static func evaluate(
         engine: ZenzEngine,
@@ -30,7 +40,8 @@ struct ZenzInferCandidateEvaluator {
         prefixConstraint: Kana2Kanji.PrefixConstraint,
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         memoizationCache: ZenzaiMemoizationCache,
-        previousEvaluationPrompt: inout String?
+        previousEvaluationPrompt: inout String?,
+        tokenizationCache: ZenzTokenizationCache
     ) -> CandidateEvaluationResult {
         // 固定された部分の扱いはllama経路と同一。
         guard let fixedPrefix = prefixConstraint.fixedPrefix,
@@ -46,7 +57,8 @@ struct ZenzInferCandidateEvaluator {
                 prefixConstraint: prefixConstraint,
                 versionDependentConfig: versionDependentConfig,
                 memoizationCache: memoizationCache,
-                previousEvaluationPrompt: &previousEvaluationPrompt
+                previousEvaluationPrompt: &previousEvaluationPrompt,
+                tokenizationCache: tokenizationCache
             )
         }
         let fixed = Array(prefixConstraint.constraint.prefix(fixedPrefix.byteCount))
@@ -66,7 +78,8 @@ struct ZenzInferCandidateEvaluator {
             prefixConstraint: remainingConstraint,
             versionDependentConfig: self.appendingLeftSideContext(String(decoding: fixed, as: UTF8.self), to: versionDependentConfig),
             memoizationCache: memoizationCache,
-            previousEvaluationPrompt: &previousEvaluationPrompt
+            previousEvaluationPrompt: &previousEvaluationPrompt,
+            tokenizationCache: tokenizationCache
         )
         return self.prepending(fixed, to: result)
     }
@@ -81,7 +94,8 @@ struct ZenzInferCandidateEvaluator {
         prefixConstraint: Kana2Kanji.PrefixConstraint,
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         memoizationCache: ZenzaiMemoizationCache,
-        previousEvaluationPrompt: inout String?
+        previousEvaluationPrompt: inout String?,
+        tokenizationCache: ZenzTokenizationCache
     ) -> CandidateEvaluationResult {
         debug("Evaluate (ZenzInfer)", candidate)
         var userDictionaryPrompt = ""
@@ -134,8 +148,8 @@ struct ZenzInferCandidateEvaluator {
             return result
         }
 
-        guard let promptTokens = self.promptTokens(engine: engine, prompt: prompt),
-              let candidateTokenization = self.candidateTokenization(engine: engine, candidateTextForEvaluation) else {
+        guard let promptTokens = self.promptTokens(engine: engine, prompt: prompt, cache: tokenizationCache),
+              let candidateTokenization = self.candidateTokenization(engine: engine, candidateTextForEvaluation, cache: tokenizationCache) else {
             debug("ZenzInfer evaluate: tokenization failed")
             return .error
         }
@@ -168,13 +182,14 @@ struct ZenzInferCandidateEvaluator {
             addressedTokens = []
         }
 
-        // 学習・ユーザ辞書の単語は先頭のtokenで採否を判断し、以降のtokenは表記のまま残す
-        let tokenByteCounts = candidateTokens.map { (try? engine.piece($0))?.count ?? 0 }
+        // 学習・ユーザ辞書の単語は先頭のtokenで採否を判断し、以降のtokenは表記のまま残す。
+        // tokenByteCounts はこの分岐の中でしか使わないため、ここでだけ計算する
+        // (通常の候補では全トークン分の piece 取得が丸ごと無駄になっていた)。
         let userWordContinuations: [Bool]? = if candidate.data.contains(where: { !$0.metadata.isDisjoint(with: Self.userWordMetadata) }) {
             ZenzCandidateEvaluator.userWordContinuations(
                 data: candidate.data,
                 text: candidate.text,
-                tokenByteCounts: tokenByteCounts,
+                tokenByteCounts: candidateTokens.map { (try? engine.piece($0))?.count ?? 0 },
                 normalize: self.normalizeForTokenBytes
             )
         } else {
@@ -204,10 +219,19 @@ struct ZenzInferCandidateEvaluator {
         var score: Float = 0
         var alternatives: [(probabilityRatio: Float, constraint: [UInt8])] = []
 
+        // 評価入力はループの外で組み立て、候補トークンを1つずつ足していく
+        // (従来はトークン位置ごとに配列を新規確保・コピーしていた)。
+        var inputTokens = promptTokens
+        inputTokens.reserveCapacity(promptTokens.count + candidateTokens.count)
+        inputTokens.append(contentsOf: candidateTokens[..<addressedTokens.count])
+
         for index in addressedTokens.count ..< candidateTokens.count {
+            defer {
+                inputTokens.append(candidateTokens[index])
+            }
             let logits: [Float]
             do {
-                logits = try engine.evaluate(promptTokens + candidateTokens[..<index])
+                logits = try engine.evaluate(inputTokens)
             } catch {
                 debug("ZenzInfer evaluate: evaluation failed: \(error)")
                 return .error
@@ -215,17 +239,37 @@ struct ZenzInferCandidateEvaluator {
             guard logits.count == engine.vocabSize, !logits.isEmpty else {
                 return .error
             }
-            // 上位3件 (最大 + 代替候補2件) を取る
+            // 上位3件 (最大 + 代替候補2件) を取る。従来は挿入＋ソートを繰り返して
+            // いたが、結果は「logit降順・同点はtoken ID昇順 (先勝ち)」と等価なため、
+            // ソートなしの単一走査で同じ結果が得られる。rich候補が不要な場合は
+            // 最大の1件だけを追う (2位・3位は rich 候補生成でしか使わない)。
             var top: [(token: UInt16, logit: Float)] = []
-            for (token, logit) in logits.enumerated() where logit.isFinite {
-                let item = (token: UInt16(token), logit: logit)
-                if let last = top.last, top.count >= 3, item.logit <= last.logit {
-                    continue
+            if requestRichCandidates {
+                var first: (token: Int, logit: Float) = (-1, -.infinity)
+                var second: (token: Int, logit: Float) = (-1, -.infinity)
+                var third: (token: Int, logit: Float) = (-1, -.infinity)
+                for (token, logit) in logits.enumerated() where logit.isFinite {
+                    if logit > first.logit {
+                        third = second
+                        second = first
+                        first = (token, logit)
+                    } else if logit > second.logit {
+                        third = second
+                        second = (token, logit)
+                    } else if logit > third.logit {
+                        third = (token, logit)
+                    }
                 }
-                top.append(item)
-                top.sort { $0.logit > $1.logit }
-                if top.count > 3 {
-                    top.removeLast()
+                for entry in [first, second, third] where entry.token >= 0 {
+                    top.append((token: UInt16(entry.token), logit: entry.logit))
+                }
+            } else {
+                var best: (token: Int, logit: Float) = (-1, -.infinity)
+                for (token, logit) in logits.enumerated() where logit.isFinite, logit > best.logit {
+                    best = (token, logit)
+                }
+                if best.token >= 0 {
+                    top.append((token: UInt16(best.token), logit: best.logit))
                 }
             }
             guard let maxItem = top.first else {
@@ -280,7 +324,18 @@ struct ZenzInferCandidateEvaluator {
     /// プロンプト文字列をZenzInfer内部のプロンプト構築と一致するトークン列にする。
     /// マーカー (U+EE00...U+EE08) はマーカー文字列のtokenize、EE00の直後の読みは
     /// .kanaモード相当、それ以外のテキストは.textモード相当で処理する。
-    private static func promptTokens(engine: ZenzEngine, prompt: String) -> [UInt16]? {
+    private static func promptTokens(engine: ZenzEngine, prompt: String, cache: ZenzTokenizationCache) -> [UInt16]? {
+        if let entry = cache.promptEntry, entry.prompt == prompt {
+            return entry.tokens
+        }
+        let tokens = self.tokenizePrompt(engine: engine, prompt: prompt)
+        if let tokens {
+            cache.promptEntry = (prompt: prompt, tokens: tokens)
+        }
+        return tokens
+    }
+
+    private static func tokenizePrompt(engine: ZenzEngine, prompt: String) -> [UInt16]? {
         var tokens: [UInt16] = []
         var run = ""
         var kanaMode = false
@@ -380,7 +435,7 @@ struct ZenzInferCandidateEvaluator {
     }
 
     /// 候補テキストのトークン列と、各トークンの由来する文字のバイト範囲 (原文UTF-8)。
-    private struct CandidateTokenization {
+    struct CandidateTokenization {
         var tokens: [UInt16] = []
         var byteStarts: [Int] = []
         var byteEnds: [Int] = []
@@ -403,7 +458,22 @@ struct ZenzInferCandidateEvaluator {
     }
 
     /// 候補テキストを .textモード相当でトークン化し、由来する文字の範囲も記録する。
-    private static func candidateTokenization(engine: ZenzEngine, _ text: String) -> CandidateTokenization? {
+    private static func candidateTokenization(engine: ZenzEngine, _ text: String, cache: ZenzTokenizationCache) -> CandidateTokenization? {
+        // トークン化はテキストだけから決まる (入力位置・制約・文脈設定には依存しない)。
+        if let cached = cache.candidateEntries[text] {
+            return cached
+        }
+        let result = self.tokenizeCandidate(engine: engine, text)
+        if let result {
+            if cache.candidateEntries.count >= 64 {
+                cache.candidateEntries.removeAll()
+            }
+            cache.candidateEntries[text] = result
+        }
+        return result
+    }
+
+    private static func tokenizeCandidate(engine: ZenzEngine, _ text: String) -> CandidateTokenization? {
         var result = CandidateTokenization()
         result.forcePiecewise = text.contains("\n") || text.contains("\r")
         var offset = 0
