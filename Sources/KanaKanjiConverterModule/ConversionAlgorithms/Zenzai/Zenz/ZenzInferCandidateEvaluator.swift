@@ -249,6 +249,11 @@ struct ZenzInferCandidateEvaluator {
                 var second: (token: Int, logit: Float) = (-1, -.infinity)
                 var third: (token: Int, logit: Float) = (-1, -.infinity)
                 for (token, logit) in logits.enumerated() where logit.isFinite {
+                    // 3位以下は順位に影響しないため読み飛ばす (third が
+                    // 初期値のうちは logit <= -.infinity にならず素通りする)。
+                    if logit <= third.logit {
+                        continue
+                    }
                     if logit > first.logit {
                         third = second
                         second = first
@@ -260,12 +265,18 @@ struct ZenzInferCandidateEvaluator {
                         third = (token, logit)
                     }
                 }
-                for entry in [first, second, third] where entry.token >= 0 {
-                    top.append((token: UInt16(entry.token), logit: entry.logit))
+                if first.token >= 0 {
+                    top.append((token: UInt16(first.token), logit: first.logit))
+                }
+                if second.token >= 0 {
+                    top.append((token: UInt16(second.token), logit: second.logit))
+                }
+                if third.token >= 0 {
+                    top.append((token: UInt16(third.token), logit: third.logit))
                 }
             } else {
                 var best: (token: Int, logit: Float) = (-1, -.infinity)
-                for (token, logit) in logits.enumerated() where logit.isFinite, logit > best.logit {
+                for (token, logit) in logits.enumerated() where logit.isFinite && logit > best.logit {
                     best = (token, logit)
                 }
                 if best.token >= 0 {
