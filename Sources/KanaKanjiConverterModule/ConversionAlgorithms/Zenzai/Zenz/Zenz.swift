@@ -51,6 +51,12 @@ package final class Zenz {
     /// 呼び出しは `candidateEvaluate` の `inferenceLock` 内でのみ行われるため、
     /// アクセスは常に直列化されており追加のロックは不要。
     private var scoreRescueCache: [ScoreRescueCacheKey: [Float]] = [:]
+    /// トークン化結果のキャッシュ (型は ZenzInferCandidateEvaluator.swift で定義)。
+    /// アクセス条件は scoreRescueCache と同じ。
+    private var tokenizationCache = ZenzTokenizationCache()
+    /// 現在のエンジンを生成したときのスレッド数。設定と食い違っていたら
+    /// エンジンを作り直すために覚えておく。
+    private var zenzInferEngineThreads: Int?
     #endif
 
     package static func shared(resourceURL: URL) throws -> Zenz {
@@ -85,10 +91,79 @@ package final class Zenz {
     }
 
     #if ZenzInfer
+    /// 本体アプリ側の SharedStore.appGroupKey と同じ候補順で App Group 名を
+    /// 解決する。AZKKC からは AzooKeyUtils を参照できないため、解決ロジック
+    /// だけを複製している。サイドロード時は署名ツールが App Group を Team ID
+    /// 付きの名前に書き換えるため、固定名では共有先に届かない。
+    private static let zenzAppGroupKey: String = {
+        var appBundleURL = Bundle.main.bundleURL
+        if appBundleURL.pathExtension == "appex" {
+            // 拡張からは本体アプリのバンドルを辿る
+            appBundleURL = appBundleURL.deletingLastPathComponent().deletingLastPathComponent()
+        }
+        let appBundle = Bundle(url: appBundleURL)
+        var candidates: [String] = []
+        // 1. Info.plistのALTAppGroups (AltStore系ツールが書き込む)
+        if let groups = appBundle?.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] {
+            candidates.append(contentsOf: groups)
+        }
+        // 2. 内蔵プロビジョニングプロファイルのapplication-groups
+        //    (拡張自身と本体アプリの両方を見る)
+        var profileBundleURLs = [Bundle.main.bundleURL]
+        if appBundleURL != Bundle.main.bundleURL {
+            profileBundleURLs.append(appBundleURL)
+        }
+        for profileBundleURL in profileBundleURLs {
+            if let data = try? Data(contentsOf: profileBundleURL.appendingPathComponent("embedded.mobileprovision")),
+               let text = String(data: data, encoding: .isoLatin1),
+               let keyRange = text.range(of: "com.apple.security.application-groups"),
+               let arrayStart = text.range(of: "<array>", range: keyRange.upperBound..<text.endIndex),
+               let arrayEnd = text.range(of: "</array>", range: arrayStart.upperBound..<text.endIndex) {
+                var rest = text[arrayStart.upperBound..<arrayEnd.lowerBound]
+                while let open = rest.range(of: "<string>"),
+                      let close = rest.range(of: "</string>", range: open.upperBound..<rest.endIndex) {
+                    candidates.append(String(rest[open.upperBound..<close.lowerBound]))
+                    rest = rest[close.upperBound...]
+                }
+            }
+        }
+        // 3. 本体アプリのBundle ID末尾のTeam IDから推定する名前
+        if let bundleID = appBundle?.bundleIdentifier,
+           let team = bundleID.split(separator: ".").last, team.count == 10 {
+            candidates.append("group.com.azooKey.keyboard.\(team)")
+        }
+        // 4. 従来の名前 (通常のビルドはこちら)
+        candidates.append("group.com.azooKey.keyboard")
+        for candidate in candidates where FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil {
+            return candidate
+        }
+        return "group.com.azooKey.keyboard"
+    }()
+
+    /// 本体アプリの設定 (ZenzInferThreadsSettingKey、キー `zenzinfer_threads`) で
+    /// 指定されたスレッド数。未設定・範囲外は従来どおり 4。
+    private static func configuredZenzInferThreads() -> Int {
+        let stored = UserDefaults(suiteName: Self.zenzAppGroupKey)?.object(forKey: "zenzinfer_threads") as? Int
+        switch stored {
+        case 2, 3, 4, 6:
+            return stored ?? 4
+        default:
+            return 4
+        }
+    }
+
     /// ZenzInferエンジンを遅延生成する。モデル読み込みに失敗したら以後は再試行しない。
+    /// スレッド数設定が変わっていたら、次回の呼び出しでエンジンを作り直す
+    /// (採点キャッシュはスレッド数で結果が変わり得るため一緒に消す)。
     func zenzInferEngineIfAvailable() -> ZenzEngine? {
+        let threads = Self.configuredZenzInferThreads()
         if let zenzInferEngine {
-            return zenzInferEngine
+            if self.zenzInferEngineThreads == threads {
+                return zenzInferEngine
+            }
+            self.zenzInferEngine = nil
+            self.zenzInferEngineThreads = nil
+            self.scoreRescueCache.removeAll()
         }
         if zenzInferEngineUnavailable {
             return nil
@@ -96,8 +171,9 @@ package final class Zenz {
         do {
             // contextはモデルの上限 (zenz-v3.5-xsmallは256) に合わせる。
             // 上限を超えると zenz_open が InvalidContext で失敗し、評価が一切動かなくなる。
-            let engine = try ZenzEngine(modelPath: self.modelPath, threads: 4, context: 256)
+            let engine = try ZenzEngine(modelPath: self.modelPath, threads: threads, context: 256)
             self.zenzInferEngine = engine
+            self.zenzInferEngineThreads = threads
             return engine
         } catch {
             self.zenzInferEngineUnavailable = true
@@ -204,7 +280,7 @@ package final class Zenz {
         // キーを打つたびの再変換で頻繁に発生するため、結果を覚えて
         // エンジン呼び出しを省く。失敗した採点はキャッシュしない
         // (一時的な失敗を固定しないため)。
-        let reading = convertTarget.toKatakana().toHiragana()
+        let reading = targetRuby.toHiragana()
         let cacheKey = ScoreRescueCacheKey(reading: reading, config: versionDependentConfig, candidates: candidateTexts)
         let logProbabilities: [Float]
         if let cached = self.scoreRescueCache[cacheKey] {
@@ -274,7 +350,8 @@ package final class Zenz {
                         prefixConstraint: prefixConstraint,
                         versionDependentConfig: versionDependentConfig,
                         memoizationCache: memoizationCache,
-                        previousEvaluationPrompt: &previousEvaluationPrompt
+                        previousEvaluationPrompt: &previousEvaluationPrompt,
+                        tokenizationCache: self.tokenizationCache
                     )
                     // スコア救済は `.pass` のときだけ、比較できる候補が複数ある場合に限る。
                     // prefixConstraint はモデル自身の fixRequired 由来であり得るため、
