@@ -281,6 +281,10 @@ extension Kana2Kanji {
             eosNode.prevs = insertedCandidates.map(\.0)
         }
         var inferenceLimit = inferenceLimit
+                // スコア救済の比較対象 (制約なし候補一覧) は、入力と辞書状態だけで
+        // 決まり draft・review のループ中には変わらないため、初回だけ用意して
+        // 使い回す (従来は候補を評価するたびに作り直していた)。
+        var cachedUnconstrainedCandidates: [Candidate]?
         var draftIteration = 0
         // Only reuse an evaluated prefix within this search. Prediction can evaluate the
         // same reading under a different constraint using the same model context.
@@ -438,8 +442,11 @@ extension Kana2Kanji {
                 // nil を渡して独立に構築する。
                 let rescueCandidates: [Candidate]
                 if backend == .zenzInfer {
-                    if constraint.isEmpty {
+                    if let cached = cachedUnconstrainedCandidates {
+                        rescueCandidates = cached
+                    } else if constraint.isEmpty {
                         rescueCandidates = candidates
+                        cachedUnconstrainedCandidates = candidates
                     } else {
                         let unconstrainedDraft = self.kana2lattice_all(
                             latticeInputData,
@@ -449,6 +456,7 @@ extension Kana2Kanji {
                             dicdataStoreState: dicdataStoreState
                         )
                         rescueCandidates = unconstrainedDraft.result.getCandidateData().map(self.processClauseCandidate)
+                        cachedUnconstrainedCandidates = rescueCandidates
                     }
                 } else {
                     rescueCandidates = []
