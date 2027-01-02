@@ -22,7 +22,6 @@ public struct TypographySpecialCandidateProvider: SpecialCandidateProvider {
         converter.typographicalCandidates(inputData)
     }
 }
-
 public struct UnicodeSpecialCandidateProvider: SpecialCandidateProvider {
     public init() {}
     public func provideCandidates(converter: KanaKanjiConverter, inputData: ComposingText, options _: ConvertRequestOptions) -> [Candidate] {
@@ -48,14 +47,6 @@ public struct CommaSeparatedNumberSpecialCandidateProvider: SpecialCandidateProv
     public init() {}
     public func provideCandidates(converter: KanaKanjiConverter, inputData: ComposingText, options _: ConvertRequestOptions) -> [Candidate] {
         converter.commaSeparatedNumberCandidates(inputData)
-    }
-}
-
-/// 一時診断 (revert前提): 「しんだん」入力で変換診断ログを候補として返す。
-public struct ZenzDiagSpecialCandidateProvider: SpecialCandidateProvider {
-    public init() {}
-    public func provideCandidates(converter: KanaKanjiConverter, inputData: ComposingText, options _: ConvertRequestOptions) -> [Candidate] {
-        converter.toZenzDiagCandidate(inputData)
     }
 }
 
@@ -85,8 +76,4 @@ public extension SpecialCandidateProvider where Self == TimeExpressionSpecialCan
 
 public extension SpecialCandidateProvider where Self == CommaSeparatedNumberSpecialCandidateProvider {
     static var commaSeparatedNumber: Self { .init() }
-}
-
-public extension SpecialCandidateProvider where Self == ZenzDiagSpecialCandidateProvider {
-    static var zenzDiag: Self { .init() }
 }
