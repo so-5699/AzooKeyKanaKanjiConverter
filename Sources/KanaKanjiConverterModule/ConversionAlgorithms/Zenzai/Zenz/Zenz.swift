@@ -47,6 +47,10 @@ package final class Zenz {
     /// アドレス再利用で別モデルのEOSを誤って返すリスクがあった)。
     private var zenzInferEosToken: UInt16?
     private var zenzInferEosTokenResolved = false
+    /// スコア救済の採点結果キャッシュ (キーの定義は scoreRescue の直前)。
+    /// 呼び出しは `candidateEvaluate` の `inferenceLock` 内でのみ行われるため、
+    /// アクセスは常に直列化されており追加のロックは不要。
+    private var scoreRescueCache: [ScoreRescueCacheKey: [Float]] = [:]
     #endif
 
     package static func shared(resourceURL: URL) throws -> Zenz {
@@ -119,88 +123,6 @@ package final class Zenz {
         return token
     }
 
-    /// 一時診断 (revert前提): 本体アプリ側の SharedStore.appGroupKey と同じ候補順で
-    /// App Group 名を解決する。AZKKC からは AzooKeyUtils を参照できないため、
-    /// 解決ロジックだけを複製している。サイドロード時は署名ツールが App Group を
-    /// Team ID 付きの名前に書き換えるため、固定名では共有先に届かない。
-    private static let zenzRescueDebugAppGroupKey: String = {
-        var appBundleURL = Bundle.main.bundleURL
-        if appBundleURL.pathExtension == "appex" {
-            // 拡張からは本体アプリのバンドルを辿る
-            appBundleURL = appBundleURL.deletingLastPathComponent().deletingLastPathComponent()
-        }
-        let appBundle = Bundle(url: appBundleURL)
-        var candidates: [String] = []
-        // 1. Info.plistのALTAppGroups (AltStore系ツールが書き込む)
-        if let groups = appBundle?.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] {
-            candidates.append(contentsOf: groups)
-        }
-        // 2. 内蔵プロビジョニングプロファイルのapplication-groups
-        //    (拡張自身と本体アプリの両方を見る)
-        var profileBundleURLs = [Bundle.main.bundleURL]
-        if appBundleURL != Bundle.main.bundleURL {
-            profileBundleURLs.append(appBundleURL)
-        }
-        for profileBundleURL in profileBundleURLs {
-            if let data = try? Data(contentsOf: profileBundleURL.appendingPathComponent("embedded.mobileprovision")),
-               let text = String(data: data, encoding: .isoLatin1),
-               let keyRange = text.range(of: "com.apple.security.application-groups"),
-               let arrayStart = text.range(of: "<array>", range: keyRange.upperBound..<text.endIndex),
-           let arrayEnd = text.range(of: "</array>", range: arrayStart.upperBound..<text.endIndex) {
-            var rest = text[arrayStart.upperBound..<arrayEnd.lowerBound]
-            while let open = rest.range(of: "<string>"),
-                  let close = rest.range(of: "</string>", range: open.upperBound..<rest.endIndex) {
-                candidates.append(String(rest[open.upperBound..<close.lowerBound]))
-                rest = rest[close.upperBound...]
-            }
-           }
-        }
-        // 3. 本体アプリのBundle ID末尾のTeam IDから推定する名前
-        if let bundleID = appBundle?.bundleIdentifier,
-           let team = bundleID.split(separator: ".").last, team.count == 10 {
-            candidates.append("group.com.azooKey.keyboard.\(team)")
-        }
-        // 4. 従来の名前 (通常のビルドはこちら)
-        candidates.append("group.com.azooKey.keyboard")
-        for candidate in candidates where FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil {
-            return candidate
-        }
-        return "group.com.azooKey.keyboard"
-    }()
-
-    /// 一時診断 (revert前提): 入口記録をプロセス内で1回だけに絞るためのフラグ。
-    private var zenzDiagEntryLogged = false
-
-    /// 一時診断 (revert前提): スコア救済の実行記録を App Group の UserDefaults に残し、
-    /// 本体アプリのカスタムタブ管理画面から読めるようにする。
-    private func zenzRescueDebugLog(_ line: String) {
-        // 拡張プロセス内の標準UserDefaultsにも必ず残す
-        // (App Group経由で届かない場合に「しんだん」候補から回収するため)。
-        let localKey = "zenzFullRescueDebugLocal"
-        var localText = UserDefaults.standard.string(forKey: localKey) ?? ""
-        if localText.isEmpty {
-            localText = "appGroupKey=" + Self.zenzRescueDebugAppGroupKey
-        }
-        localText += "\n" + line
-        if localText.count > 12000 {
-            localText = String(localText.suffix(12000))
-        }
-        UserDefaults.standard.set(localText, forKey: localKey)
-        guard let defaults = UserDefaults(suiteName: Self.zenzRescueDebugAppGroupKey) else {
-            return
-        }
-        let key = "zenzFullRescueDebug"
-        var text = defaults.string(forKey: key) ?? ""
-        if text.isEmpty {
-            text = "appGroupKey=" + Self.zenzRescueDebugAppGroupKey
-        }
-        text += "\n" + line
-        if text.count > 12000 {
-            text = String(text.suffix(12000))
-        }
-        defaults.set(text, forKey: key)
-    }
-
     /// スコア救済: なぞり方式の評価器が `.pass` させた候補について、候補全体の
     /// 合計スコア (ZenzInferの `score`) を比べ直し、合計スコアで厳密に上回る
     /// 別候補がいればその候補を `.wholeResult` として返す。救済しない場合は nil。
@@ -211,6 +133,17 @@ package final class Zenz {
     /// その取りこぼしへの保険として、スコア方式 (ZenzInferBackend) と同じ
     /// プロンプト文脈で候補を採点し直す。
     /// 呼び出しは `candidateEvaluate` の `inferenceLock` 内でのみ行われる。
+
+    /// スコア救済の採点結果キャッシュのキー。`engine.score` の結果は
+    /// (読み・候補列・文脈設定) だけで決まるため、この3要素で引く。
+    /// 文脈設定は `ZenzaiVersionDependentMode` ごと入れる (Hashable で、
+    /// v2/v3 の差も nil と空文字列の差も区別できる。文字列連結のキーだと
+    /// 区切り文字の衝突で別条件が混ざる危険があるため使わない)。
+    private struct ScoreRescueCacheKey: Hashable {
+        var reading: String
+        var config: ConvertRequestOptions.ZenzaiVersionDependentMode
+        var candidates: [String]
+    }
     private func scoreRescue(
         engine: ZenzEngine,
         convertTarget: String,
@@ -239,39 +172,61 @@ package final class Zenz {
             )
         }
         // 比較対象は、制約で絞られる前の候補一覧 (rescueCandidates) を優先する。
-        // 制約適用後の一覧だけでは、区切り方の違う候補が漏れるため。
+        // 制約適用後の一覧だけでは、区切り方の違う候補が一覧から漏れてしまうため。
         // 読みが対象と完全一致する候補を先に並べ、上限は20件とする。
         // 通った候補は比較の基準として必ず含める。
         let source = rescueCandidates.isEmpty ? candidates : rescueCandidates
         var seen = Set<String>()
         let unique = source.filter { seen.insert($0.text).inserted }
         let targetRuby = convertTarget.toKatakana()
-        let exactReading = unique.filter { $0.data.reduce(into: "") { $0 += $1.ruby } == targetRuby }
-        let otherReading = unique.filter { $0.data.reduce(into: "") { $0 += $1.ruby } != targetRuby }
-        var orderedTexts = (exactReading + otherReading).map(\.text)
-        if !orderedTexts.contains(passedCandidate.text) {
-            orderedTexts.insert(passedCandidate.text, at: 0)
+        var exactReading: [Candidate] = []
+        var otherReading: [Candidate] = []
+        for candidate in unique {
+            if candidate.data.reduce(into: "") { $0 += $1.ruby } == targetRuby {
+                exactReading.append(candidate)
+            } else {
+                otherReading.append(candidate)
+            }
         }
+        var orderedTexts = (exactReading + otherReading).map(\.text)
+        // 通った候補が21件目以降にあると、contains が true になるため先頭へ
+        // 移らず、直後の prefix(20) で切り落とされてしまう (その場合
+        // firstIndex が nil になり、救済が静かに見送られていた)。
+        // 先に取り除いてから先頭へ入れ直す。
+        orderedTexts.removeAll { $0 == passedCandidate.text }
+        orderedTexts.insert(passedCandidate.text, at: 0)
         let candidateTexts = Array(orderedTexts.prefix(20))
         guard candidateTexts.count > 1,
               let passedIndex = candidateTexts.firstIndex(of: passedCandidate.text) else {
-            self.zenzRescueDebugLog("rescue nil: candidateCount=\(candidateTexts.count)")
             return nil
         }
-        guard let scores = try? engine.score(
-            reading: convertTarget.toKatakana().toHiragana(),
-            candidates: candidateTexts,
-            context: context
-        ), scores.count == candidateTexts.count,
-              scores.allSatisfy({ $0.logProbability.isFinite }) else {
-            self.zenzRescueDebugLog("rescue nil: scoreFailed texts=\(candidateTexts)")
-            return nil
+        // 採点結果のキャッシュ。同じ (読み・文脈・候補列) の再採点は、
+        // キーを打つたびの再変換で頻繁に発生するため、結果を覚えて
+        // エンジン呼び出しを省く。失敗した採点はキャッシュしない
+        // (一時的な失敗を固定しないため)。
+        let reading = convertTarget.toKatakana().toHiragana()
+        let cacheKey = ScoreRescueCacheKey(reading: reading, config: versionDependentConfig, candidates: candidateTexts)
+        let logProbabilities: [Float]
+        if let cached = self.scoreRescueCache[cacheKey] {
+            logProbabilities = cached
+        } else {
+            guard let scores = try? engine.score(
+                reading: reading,
+                candidates: candidateTexts,
+                context: context
+            ), scores.count == candidateTexts.count,
+                  scores.allSatisfy({ $0.logProbability.isFinite }) else {
+                return nil
+            }
+            logProbabilities = scores.map(\.logProbability)
+            if self.scoreRescueCache.count >= 256 {
+                self.scoreRescueCache.removeAll()
+            }
+            self.scoreRescueCache[cacheKey] = logProbabilities
         }
-        self.zenzRescueDebugLog("scores target=\(convertTarget) passed=\(passedCandidate.text)(\(passedIndex)) " + zip(candidateTexts, scores).map { "\($0)=\($1.logProbability)" }.joined(separator: ","))
-        guard let bestIndex = scores.indices.max(by: { scores[$0].logProbability < scores[$1].logProbability }),
+        guard let bestIndex = logProbabilities.indices.max(by: { logProbabilities[$0] < logProbabilities[$1] }),
               bestIndex != passedIndex,
-              scores[bestIndex].logProbability > scores[passedIndex].logProbability else {
-            self.zenzRescueDebugLog("rescue nil: bestNotBetter")
+              logProbabilities[bestIndex] > logProbabilities[passedIndex] else {
             return nil
         }
         return .wholeResult(candidateTexts[bestIndex])
@@ -301,23 +256,6 @@ package final class Zenz {
                 #if ZenzInfer
                 // パーソナライゼーション未指定時は、llama経路と同じ判断手続きの
                 // ZenzInfer版評価器を使う。指定時はscore方式へフォールバックする。
-                                // 一時診断 (revert前提): 経路の入口でゲート条件を1回だけ記録する。
-                // 右文脈の有無に依らず記録し、エンジン・EOS・候補数・右文脈の長さ・
-                // 解決済みApp Group名・コンテナ取得可否をまとめて残す。
-                if !self.zenzDiagEntryLogged {
-                    self.zenzDiagEntryLogged = true
-                    let entryRightLength: Int
-                    switch versionDependentConfig {
-                    case .v3(let config):
-                        entryRightLength = (config.rightSideContext ?? "").count
-                    case .v2:
-                        entryRightLength = -1
-                    }
-                    let entryEngine = self.zenzInferEngineIfAvailable()
-                    let entryEos = entryEngine.flatMap { self.resolvedZenzInferEosToken(engine: $0) } != nil
-                    let entryContainer = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.zenzRescueDebugAppGroupKey) != nil
-                    self.zenzRescueDebugLog("enter2 personalization=\(personalizationMode != nil) engine=\(entryEngine != nil) eos=\(entryEos) count=\(candidates.count) rightLen=\(entryRightLength) group=\(Self.zenzRescueDebugAppGroupKey) container=\(entryContainer)")
-                }
                 if personalizationMode == nil,
                    let engine = self.zenzInferEngineIfAvailable(),
                    let candidate = candidates.first {
@@ -343,27 +281,6 @@ package final class Zenz {
                     // ユーザ指定の fixedPrefix が無く、通った候補が現在の制約を満たす
                     // 場合に救済する。学習・ユーザ辞書由来の候補は、評価器本体が
                     // 優先度を付けて通した可能性があるため救済の対象にしない。
-                    let rightContextForDebug: String
-                    switch versionDependentConfig {
-                    case .v3(let config):
-                        rightContextForDebug = config.rightSideContext ?? ""
-                    case .v2:
-                        rightContextForDebug = ""
-                    }
-                    if !rightContextForDebug.isEmpty {
-                        let resultKind: String
-                        switch result {
-                        case .pass:
-                            resultKind = "pass"
-                        case .fixRequired:
-                            resultKind = "fixRequired"
-                        case .wholeResult(let text):
-                            resultKind = "wholeResult(\(text))"
-                        case .error:
-                            resultKind = "error"
-                        }
-                        self.zenzRescueDebugLog("eval target=\(convertTarget) right=\(rightContextForDebug) cand=\(candidate.text) result=\(resultKind) constraint=\(String(decoding: prefixConstraint.constraint, as: UTF8.self)) fixed=\(prefixConstraint.fixedPrefix != nil) count=\(candidates.count)")
-                    }
                     if case .pass = result,
                        prefixConstraint.fixedPrefix == nil,
                        Array(candidate.text.utf8).starts(with: prefixConstraint.constraint),
@@ -376,7 +293,6 @@ package final class Zenz {
                            rescueCandidates: rescueCandidates,
                            versionDependentConfig: versionDependentConfig
                        ) {
-                        self.zenzRescueDebugLog("rescue FIRED -> \(rescued)")
                         return rescued
                     }
                     return result
